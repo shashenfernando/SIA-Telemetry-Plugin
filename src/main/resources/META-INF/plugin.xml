@@ -1,0 +1,70 @@
+<!-- Plugin Configuration File. Read more: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
+<idea-plugin>
+    <!-- Unique identifier of the plugin. It should be FQN. It cannot be changed between the plugin versions. -->
+    <id>com.example.sia-telemetry-plugin</id>
+
+    <!-- Public plugin name should be written in Title Case.
+         Guidelines: https://plugins.jetbrains.com/docs/marketplace/best-practices-for-listing.html#plugin-name -->
+    <name>SIA Telemetry</name>
+
+    <!-- A displayed Vendor name or Organization ID displayed on the Plugins Page. -->
+<!--    <vendor url="https://www.yourcompany.com">YourCompany</vendor>-->
+    <vendor>SIA Team</vendor>
+
+    <!-- Description of the plugin displayed on the Plugin Page and IDE Plugin Manager.
+         Guidelines: https://plugins.jetbrains.com/docs/marketplace/best-practices-for-listing.html#plugin-description -->
+    <description><![CDATA[
+    Captures developer coding activity, line churn, context switching, and error metrics for SIA-Core burnout risk analysis.
+]]></description>
+
+    <!-- Product and plugin compatibility requirements.
+         Read more: https://plugins.jetbrains.com/docs/intellij/plugin-compatibility.html -->
+    <!-- Core platform dependency -->
+    <depends>com.intellij.modules.platform</depends>
+    <!-- Required for Java-specific APIs: HighlightInfo, HighlightSeverity,
+         DaemonCodeAnalyzer, XDebuggerManagerListener used by our listeners -->
+    <depends>com.intellij.java</depends>
+
+    <!-- Extension points defined by the plugin.
+         Read more: https://plugins.jetbrains.com/docs/intellij/plugin-extension-points.html -->
+<!--    <extensions defaultExtensionNs="com.intellij">-->
+
+<!--    </extensions>-->
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- Application-level persistent settings (@Service annotation registers it,
+             but applicationService entry is still required for PersistentStateComponent) -->
+        <applicationService serviceImplementation="siatelemetryplugin.settings.AppSettingsState"/>
+
+
+        <!-- Startup: show consent dialog, initialize services -->
+        <postStartupActivity implementation="siatelemetryplugin.activity.PluginStartupActivity"/>
+    </extensions>
+
+    <applicationListeners>
+        <!-- AI inline completion tracking: accept (Tab/Enter) and reject (Escape) -->
+        <listener class="siatelemetryplugin.listener.AiCompletionListener"
+                  topic="com.intellij.openapi.actionSystem.ex.AnActionListener"/>
+        <!-- Copy / Cut / Paste action interception -->
+        <listener class="siatelemetryplugin.listener.CopyPasteTrackingListener"
+                  topic="com.intellij.openapi.actionSystem.ex.AnActionListener"/>
+        <!-- IDE window focus → pause telemetry when unfocused -->
+        <listener class="siatelemetryplugin.listener.WindowFocusTrackingListener"
+                  topic="com.intellij.openapi.application.ApplicationActivationListener"/>
+        <!-- Graceful flush on IDE shutdown -->
+        <listener class="siatelemetryplugin.listener.AppShutdownListener"
+                  topic="com.intellij.ide.AppLifecycleListener"/>
+    </applicationListeners>
+
+    <projectListeners>
+        <!-- File/tab switch context navigation tracking -->
+        <listener class="siatelemetryplugin.listener.EditorActivityListener"
+                  topic="com.intellij.openapi.fileEditor.FileEditorManagerListener"/>
+        <!-- Real-time error count via daemon analysis -->
+        <listener class="siatelemetryplugin.listener.ErrorTrackingListener"
+                  topic="com.intellij.codeInsight.daemon.DaemonCodeAnalyzer$DaemonListener"/>
+        <!-- Debug session timing -->
+        <listener class="siatelemetryplugin.listener.DebugSessionListener"
+                  topic="com.intellij.xdebugger.XDebuggerManagerListener"/>
+    </projectListeners>
+
+</idea-plugin>
