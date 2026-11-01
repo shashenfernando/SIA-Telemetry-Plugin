@@ -28,7 +28,7 @@ public class PluginStartupActivity implements ProjectActivity {
         sessionState.restorePersistedConsent();
 
         // Always prompt on every IDE/project startup so the user can confirm
-        // or update identity emails (e.g. smartwatch email) that may change
+        // or update identity emails (e.g. Jira email) that may change
         // between sessions. The dialog is pre-filled with previously stored
         // values so the user only needs to edit what changed.
         ApplicationManager.getApplication().invokeLater(() -> {
@@ -55,6 +55,17 @@ public class PluginStartupActivity implements ProjectActivity {
                     documentListener,
                     project
             );
+
+            // Register the AI-insertion active-inspection tracker (struggle /
+            // error-spike detection) as both a caret and document listener on
+            // the global multicaster. It internally filters events to this
+            // project. Eagerly fetching the service instance here (rather than
+            // lazily on first AI acceptance) ensures the listener is attached
+            // from plugin startup, not only after the first AI suggestion.
+            siatelemetryplugin.listener.AiInsertionTrackingService tracker =
+                    siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project);
+            EditorFactory.getInstance().getEventMulticaster().addCaretListener(tracker, project);
+            EditorFactory.getInstance().getEventMulticaster().addDocumentListener(tracker, project);
 
             // Register per-editor listeners for mouse activity (idle detection)
             EditorMouseActivityListener mouseListener = new EditorMouseActivityListener(project);

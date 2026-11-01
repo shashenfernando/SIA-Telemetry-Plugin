@@ -10,17 +10,11 @@ import com.intellij.openapi.components.Storage;
 import com.intellij.util.xmlb.XmlSerializerUtil;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import siatelemetryplugin.config.ConfigResolver;
 
-import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Objects;
-import java.util.Properties;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * Stores plugin configuration settings persistently across IDE restarts.
@@ -30,13 +24,17 @@ import java.util.logging.Logger;
  * config backups, VCS-committed IDE folders, or shared machines.
  *
  * The backend URL is NOT persisted in plugin state or exposed via any
- * settings UI. It is resolved with the following precedence (highest first):
+ * settings UI. It is resolved by {@link ConfigResolver} with precedence
+ * (highest first):
  *  1. {@code SIA_TELEMETRY_BACKEND_URL} environment variable — infra/CI/CD override,
  *     used for staging/production deployments without rebuilding the plugin.
- *  2. {@code application.local.properties} — gitignored, local developer override
- *     used for pointing at a local/dev backend during testing.
- *  3. {@code application.properties} — committed default (production) config
- *     bundled with the plugin.
+ *  2. {@code application.local.properties} — gitignored, local developer
+ *     override, loaded ONLY when running with the {@code local} environment
+ *     flag set ({@code sia.telemetry.env}/{@code SIA_TELEMETRY_ENV}; see
+ *     {@code ConfigResolver}); never consulted in {@code dev}/{@code production}.
+ *  3. {@code application.properties} — committed default config, used in
+ *     both {@code dev} (non-local) and {@code production}, bundled with
+ *     the plugin.
  * Only HTTPS URLs are accepted at any level.
  */
 @State(
@@ -45,24 +43,60 @@ import java.util.logging.Logger;
 )
 public class AppSettingsState implements PersistentStateComponent<AppSettingsState> {
 
-    private static final Logger LOG = Logger.getLogger(AppSettingsState.class.getName());
-
     private static final String BACKEND_URL_ENV_VAR = "SIA_TELEMETRY_BACKEND_URL";
     private static final String BACKEND_URL_PROPERTY_KEY = "backend.url";
-    private static final String DEFAULT_CONFIG_RESOURCE = "/application.properties";
-    private static final String LOCAL_CONFIG_RESOURCE = "/application.local.properties";
 
-    /** Matches {@code ${VAR_NAME}} placeholders inside property values, e.g. {@code backend.url=${BACKEND_URL}}. */
-    private static final Pattern PLACEHOLDER_PATTERN = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)}");
-
-    /** Lazily-loaded, cached merged properties (local overrides default). */
-    private static volatile Properties mergedConfig;
+    /**
+     * Default multiplier applied to the session-specific median active
+     * AI-inspection duration when classifying an {@code aiComprehensionStruggleCount}
+     * event (duration &gt; median * multiplier). Per the research proposal this
+     * is a starting value to be calibrated during the pilot study, not a fixed
+     * research constant — hence it is a configurable, persisted field rather
+     * than a hardcoded literal in the detection logic.
+     */
+    private static final double DEFAULT_AI_STRUGGLE_MULTIPLIER = 2.0;
+    /**
+     * Minimum number of completed AI-insertion active-inspection events a
+     * session must already have before a median/struggle classification is
+     * computed for a new one. Below this, insufficient-data is logged and no
+     * struggle event is emitted (never a misleadingly early classification).
+     */
+    private static final int DEFAULT_AI_STRUGGLE_MIN_SESSION_SAMPLES = 3;
 
     private static final CredentialAttributes JWT_CREDENTIAL_ATTRIBUTES =
             new CredentialAttributes(CredentialAttributesKt.generateServiceName("SiaTelemetryPlugin", "JWT_TOKEN"));
 
     private static final CredentialAttributes DEV_TOKEN_CREDENTIAL_ATTRIBUTES =
             new CredentialAttributes(CredentialAttributesKt.generateServiceName("SiaTelemetryPlugin", "DEVELOPER_TOKEN"));
+
+    /**
+     * Persisted (non-sensitive) AI-struggle detection tuning fields. Public,
+     * no-getter-required fields so {@link XmlSerializerUtil#copyBean} can
+     * (de)serialize them directly, consistent with standard
+     * {@code PersistentStateComponent} bean conventions. Use the validating
+     * getters/setters below rather than reading these directly, since a
+     * corrupted/edited XML value could otherwise be zero or negative.
+     */
+    public double aiStruggleMultiplier = DEFAULT_AI_STRUGGLE_MULTIPLIER;
+    public int aiStruggleMinSessionSamples = DEFAULT_AI_STRUGGLE_MIN_SESSION_SAMPLES;
+
+    /** Returns the configured struggle multiplier, falling back to the documented default if unset/invalid. */
+    public double getAiStruggleMultiplier() {
+        return aiStruggleMultiplier > 0 ? aiStruggleMultiplier : DEFAULT_AI_STRUGGLE_MULTIPLIER;
+    }
+
+    public void setAiStruggleMultiplier(double value) {
+        this.aiStruggleMultiplier = value > 0 ? value : DEFAULT_AI_STRUGGLE_MULTIPLIER;
+    }
+
+    /** Returns the configured minimum session sample size, falling back to the documented default if unset/invalid. */
+    public int getAiStruggleMinSessionSamples() {
+        return aiStruggleMinSessionSamples > 0 ? aiStruggleMinSessionSamples : DEFAULT_AI_STRUGGLE_MIN_SESSION_SAMPLES;
+    }
+
+    public void setAiStruggleMinSessionSamples(int value) {
+        this.aiStruggleMinSessionSamples = value > 0 ? value : DEFAULT_AI_STRUGGLE_MIN_SESSION_SAMPLES;
+    }
 
     @NotNull
     public static AppSettingsState getInstance() {
@@ -97,44 +131,15 @@ public class AppSettingsState implements PersistentStateComponent<AppSettingsSta
     }
 
     /**
-     * Returns the telemetry backend URL, resolved with precedence:
-     *  1. {@code SIA_TELEMETRY_BACKEND_URL} environment variable
-     *  2. {@code application.local.properties} (local dev override)
-     *  3. {@code application.properties} (committed default)
-     * Returns {@code null} if unset, blank, malformed, or not HTTPS — callers
-     * must treat a null return as "do not send".
+     * Returns the telemetry backend URL, resolved via {@link ConfigResolver}
+     * (environment variable, then local/default properties). Returns
+     * {@code null} if unset, blank, malformed, or not HTTPS — callers must
+     * treat a null return as "do not send".
      */
     @Nullable
     public String getBackendUrl() {
-        String validatedEnv = validateHttpsUrl(System.getenv(BACKEND_URL_ENV_VAR));
-        if (validatedEnv != null) return validatedEnv;
-
-        String propsValue = loadMergedConfig().getProperty(BACKEND_URL_PROPERTY_KEY);
-        return validateHttpsUrl(resolvePlaceholders(propsValue));
-    }
-
-    /**
-     * Expands {@code ${VAR_NAME}} placeholders in a property value using
-     * environment variables (e.g. {@code backend.url=${BACKEND_URL}}). This
-     * allows infra/CI/CD (Docker, Kubernetes, GitHub Actions secrets, etc.)
-     * to inject sensitive values (URLs, tokens) at deploy time without ever
-     * hardcoding them in the committed properties files. Unresolvable
-     * placeholders (env var not set) are left as-is, which will then fail
-     * HTTPS validation and safely disable sending rather than leaking the
-     * literal placeholder text.
-     */
-    @Nullable
-    private static String resolvePlaceholders(@Nullable String value) {
-        if (value == null || value.isBlank()) return value;
-        Matcher matcher = PLACEHOLDER_PATTERN.matcher(value);
-        StringBuilder result = new StringBuilder();
-        while (matcher.find()) {
-            String envVarName = matcher.group(1);
-            String envVarValue = System.getenv(envVarName);
-            matcher.appendReplacement(result, Matcher.quoteReplacement(envVarValue != null ? envVarValue : ""));
-        }
-        matcher.appendTail(result);
-        return result.toString();
+        String resolved = ConfigResolver.resolve(BACKEND_URL_ENV_VAR, BACKEND_URL_PROPERTY_KEY);
+        return validateHttpsUrl(resolved);
     }
 
     /**
@@ -152,35 +157,6 @@ public class AppSettingsState implements PersistentStateComponent<AppSettingsSta
             return null;
         }
         return trimmed;
-    }
-
-    /**
-     * Loads and caches merged configuration: {@code application.properties}
-     * (defaults) overlaid with {@code application.local.properties}
-     * (local overrides, if present on the classpath). Failures are logged
-     * and result in a safe, possibly-empty Properties object.
-     */
-    @NotNull
-    private static Properties loadMergedConfig() {
-        Properties cached = mergedConfig;
-        if (cached != null) return cached;
-
-        Properties merged = new Properties();
-        loadResourceInto(merged, DEFAULT_CONFIG_RESOURCE);
-        loadResourceInto(merged, LOCAL_CONFIG_RESOURCE);
-
-        mergedConfig = merged;
-        return merged;
-    }
-
-    private static void loadResourceInto(@NotNull Properties target, @NotNull String resourcePath) {
-        try (InputStream in = AppSettingsState.class.getResourceAsStream(resourcePath)) {
-            if (in != null) {
-                target.load(in);
-            }
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, "Failed to load config resource: " + resourcePath, e);
-        }
     }
 
     @Override

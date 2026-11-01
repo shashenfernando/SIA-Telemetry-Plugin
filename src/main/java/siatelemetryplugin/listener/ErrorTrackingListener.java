@@ -53,7 +53,13 @@ public class ErrorTrackingListener implements DaemonCodeAnalyzer.DaemonListener 
 
         // Update each project's error count with the total
         for (java.util.Map.Entry<Project, Integer> entry : projectErrors.entrySet()) {
-            TelemetryCollectorService.getInstance(entry.getKey()).setErrorCount(entry.getValue());
+            Project project = entry.getKey();
+            int count = entry.getValue();
+            TelemetryCollectorService.getInstance(project).setErrorCount(count);
+            // Independently notify the AI-struggle tracker so it can evaluate
+            // post-insertion error spikes with a per-insertion baseline/window
+            // (see AiInsertionTrackingService.onErrorCountChanged).
+            siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project).onErrorCountChanged(count);
         }
     }
 }

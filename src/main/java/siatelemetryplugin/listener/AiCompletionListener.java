@@ -10,31 +10,62 @@ import org.jetbrains.annotations.NotNull;
 import siatelemetryplugin.service.TelemetryCollectorService;
 import siatelemetryplugin.state.TelemetrySessionState;
 
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Silently tracks developer behaviour around AI inline code completions.
  *
- * Three behaviours are tracked without any UI or popups:
+ * Three behaviours are tracked without any UI or popups, each from a
+ * confirmed, explicit IDE action — never inferred from generic document
+ * changes:
  *
  *  1. AI GENERATED  — an AI inline suggestion was inserted into the editor
  *                     (developer pressed Tab/Enter to accept it from the
- *                     completion popup). Increments {@code aiGeneratedLines}.
+ *                     completion popup). Increments {@code aiGeneratedLines}
+ *                     and arms active-inspection / error-spike tracking for
+ *                     this specific insertion in
+ *                     {@link AiInsertionTrackingService}.
  *
- *  2. AI ACCEPTED   — developer continues coding after the insertion without
- *                     deleting it within the 90-second monitoring window.
- *                     No extra counter; inferred from absence of rejection.
+ *  2. AI ACCEPTED   — implicit: no extra counter is kept for "accepted and
+ *                     kept" — it is simply the absence of an explicit
+ *                     rejection (below). Ordinary subsequent editing or
+ *                     deletion of the accepted code is NOT treated as a
+ *                     rejection signal (see requirement C).
  *
- *  3. AI REJECTED   — developer deletes lines covering ≥50% of the inserted
- *                     block within 90 seconds of the insertion. Detected
- *                     silently inside {@link TelemetryCollectorService#incrementDeletedLines}.
- *                     Increments {@code aiCodeRejectionCount}.
+ *  3. AI REJECTED   — developer presses Escape or otherwise explicitly
+ *                     dismisses the suggestion BEFORE accepting it.
+ *                     Increments {@code aiCodeRejectionCount}. This is the
+ *                     ONLY source of rejection counts; deletion-based
+ *                     inference was deliberately removed (deleting code,
+ *                     including a refactor of recently-accepted AI code, is
+ *                     ordinary editing, not a confirmed rejection).
+ *
+ * Partial acceptance limitation (requirement A): none of the supported
+ * integrations expose a distinct "partially accepted, rest rejected" event
+ * through a public/stable API beyond the already-listed word/line-granular
+ * accept actions (e.g. Copilot's {@code acceptWord}/{@code acceptLine}),
+ * each of which is itself a full, confirmed acceptance of that smaller unit.
+ * No further "partial acceptance" signal is reliably obtainable without
+ * vendor-private APIs, so none is approximated here.
  *
  * Works with GitHub Copilot, JetBrains AI Assistant, Tabnine, Amazon Q /
  * CodeWhisperer, Codeium, Supermaven, Continue, and any other inline
  * completion provider that routes through IntelliJ's action system.
  */
 public class AiCompletionListener implements AnActionListener {
+
+    /**
+     * Caret offset captured in {@link #beforeActionPerformed} just before an
+     * accept action runs, keyed by editor, so {@link #afterActionPerformed}
+     * can derive the actual inserted text range from the caret-position
+     * delta. Entries are always removed by the matching afterActionPerformed
+     * call; if an accept action is ever interrupted before completing, the
+     * stale entry is bounded by the (small) number of distinct open editors
+     * and is harmless.
+     */
+    private final Map<Editor, Integer> pendingAcceptCaretOffsets = new ConcurrentHashMap<>();
 
     // Inline completion accept action IDs — fired on Tab/Enter acceptance
     // Covers: GitHub Copilot, JetBrains AI Assistant, Tabnine, Amazon Q/CodeWhisperer,
@@ -125,6 +156,23 @@ public class AiCompletionListener implements AnActionListener {
     );
 
     @Override
+    public void beforeActionPerformed(@NotNull AnAction action, @NotNull AnActionEvent event) {
+        String id = actionId(action);
+        if (id == null || !ACCEPT_ACTIONS.contains(id)) return;
+
+        Editor editor = event.getData(com.intellij.openapi.actionSystem.CommonDataKeys.EDITOR);
+        if (editor == null || editor.isDisposed()) return;
+
+        // Capture the caret offset BEFORE the accept action runs, so that after
+        // it completes we can derive the actual inserted range from the caret
+        // delta. No AI integration used here exposes the exact inserted-text
+        // range through a public/stable API, so this before/after caret-offset
+        // delta (both standard IntelliJ Platform APIs) is the most reliable
+        // approximation available without inventing an unsupported mechanism.
+        pendingAcceptCaretOffsets.put(editor, editor.getCaretModel().getOffset());
+    }
+
+    @Override
     public void afterActionPerformed(@NotNull AnAction action,
                                      @NotNull AnActionEvent event,
                                      @NotNull AnActionResult result) {
@@ -139,21 +187,65 @@ public class AiCompletionListener implements AnActionListener {
 
         if (ACCEPT_ACTIONS.contains(id)) {
             // Developer pressed Tab/Enter — AI code was inserted.
-            // Count inserted lines and arm the 90s rejection-detection window.
             Editor editor = event.getData(com.intellij.openapi.actionSystem.CommonDataKeys.EDITOR);
-            int lines = estimateInsertedLines(editor);
+            if (editor == null || editor.isDisposed()) return;
+
+            Integer beforeOffset = pendingAcceptCaretOffsets.remove(editor);
+            int afterOffset = editor.getCaretModel().getOffset();
+
+            int lines;
+            if (beforeOffset != null && beforeOffset < afterOffset) {
+                lines = countNewlinesInRange(editor, beforeOffset, afterOffset);
+            } else {
+                // Fallback (e.g. beforeActionPerformed was not delivered for this
+                // action, or the caret did not move forward): use the legacy
+                // selection-based estimate rather than skip counting entirely.
+                lines = estimateInsertedLines(editor);
+            }
             collector.recordAiAcceptance(lines);
+
+            // Arm active-inspection + error-spike tracking for this specific
+            // insertion, using the actual range when available.
+            if (beforeOffset != null && beforeOffset < afterOffset) {
+                siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project)
+                        .onAiInsertionAccepted(editor, beforeOffset, afterOffset);
+            }
 
         } else if (DISMISS_ACTIONS.contains(id)) {
             // Developer pressed Escape — explicitly dismissed the suggestion
-            // before accepting. Count as a rejection immediately.
+            // before accepting. This is the ONLY source of rejection counts;
+            // ordinary deletion/editing is never inferred as a rejection.
             collector.recordAiRejection();
         }
     }
 
     /**
-     * Estimates the number of lines in the just-accepted completion.
-     * Falls back to 1 if the selection cannot be read.
+     * Counts newlines in the document range [start, end), used to derive the
+     * number of inserted lines from the actual accepted text once a reliable
+     * before/after caret-offset range is available.
+     */
+    private static int countNewlinesInRange(@NotNull Editor editor, int start, int end) {
+        try {
+            CharSequence text = editor.getDocument().getCharsSequence();
+            int length = text.length();
+            int s = Math.max(0, Math.min(start, length));
+            int e = Math.max(s, Math.min(end, length));
+            if (e <= s) return 1;
+            int newlines = 0;
+            for (int i = s; i < e; i++) {
+                if (text.charAt(i) == '\n') newlines++;
+            }
+            return Math.max(1, newlines + 1);
+        } catch (Exception ignored) {
+            return 1;
+        }
+    }
+
+    /**
+     * Estimates the number of lines in the just-accepted completion using the
+     * current selection. Fallback only — used when the before/after caret
+     * offset range could not be captured. Falls back to 1 if the selection
+     * cannot be read either.
      */
     private static int estimateInsertedLines(@NotNull Editor editor) {
         try {

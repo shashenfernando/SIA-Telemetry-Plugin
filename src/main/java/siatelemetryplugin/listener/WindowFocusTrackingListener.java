@@ -29,6 +29,11 @@ public class WindowFocusTrackingListener implements ApplicationActivationListene
         for (Project project : ProjectManager.getInstance().getOpenProjects()) {
             if (!project.isDisposed()) {
                 TelemetrySessionState.getInstance(project).setWindowFocused(focused);
+                // Application inactivity must exclude time from active AI-insertion
+                // inspection windows (requirement D.2) — notify the tracker so it
+                // can suspend/resume its caret-based accumulation accordingly.
+                siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project)
+                        .onApplicationFocusChanged(focused);
             }
         }
     }

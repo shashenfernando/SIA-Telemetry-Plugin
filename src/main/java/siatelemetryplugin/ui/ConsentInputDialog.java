@@ -14,9 +14,20 @@ import siatelemetryplugin.util.EmailValidator;
 
 import javax.swing.*;
 
+/**
+ * Consent dialog shown before any telemetry is collected.
+ *
+ * NOTE: A "Smartwatch Account Email" field previously existed here, hidden
+ * from the UI but still required by {@code doOKAction()} — meaning the
+ * dialog silently blocked consent unless a value was supplied for data the
+ * user never saw a field for. The approved study proposal does not
+ * establish any need for smartwatch integration, so that field and its
+ * requirement have been removed entirely. Only the Jira email (used for
+ * research data triangulation, as described in the privacy notice) and the
+ * auto-detected git email are collected.
+ */
 public class ConsentInputDialog extends DialogWrapper {
 
-    private final JBTextField smartwatchEmailField = new JBTextField();
     private final JBTextField jiraEmailField = new JBTextField();
     private final JBCheckBox consentCheckBox = new JBCheckBox("I agree to participate in this research and share session telemetry data.");
     private final Project project;
@@ -30,7 +41,6 @@ public class ConsentInputDialog extends DialogWrapper {
 
         if (project != null) {
             TelemetrySessionState existing = TelemetrySessionState.getInstance(project);
-            smartwatchEmailField.setText(existing.getSmartwatchEmail());
             jiraEmailField.setText(existing.getJiraEmail());
             consentCheckBox.setSelected(existing.isConsentGiven());
         }
@@ -40,23 +50,21 @@ public class ConsentInputDialog extends DialogWrapper {
 
     @Override
     protected @Nullable JComponent createCenterPanel() {
-
-
-
         return FormBuilder.createFormBuilder()
-//                .addLabeledComponent(new JBLabel("Smartwatch Account Email:"), smartwatchEmailField, 1, false)
                 .addLabeledComponent(new JBLabel("Jira Account Email:"), jiraEmailField, 1, false)
                 .addComponent(consentCheckBox, 1)
                 .addComponent(new JBLabel("<html><body style='width: 320px; color: gray; font-size: 10px;'>" +
                         "<br><b>Privacy Notice:</b> Your identity is encrypted and stored securely. " +
-                        "Your email is hashed before leaving this device." +
+                        "Your email is hashed before leaving this device. " +
+                        "You may pause collection or withdraw consent at any time from " +
+                        "<b>Tools &gt; SIA Telemetry</b>, which also explains how to request deletion " +
+                        "of any previously submitted research records." +
                         "</body></html>"))
                 .getPanel();
     }
 
     @Override
     protected void doOKAction() {
-        String watchEmail = smartwatchEmailField.getText().trim();
         String jiraEmail = jiraEmailField.getText().trim();
         String autoGitEmail = GitEmailFetcher.getAutoGitEmail();
 
@@ -65,18 +73,18 @@ public class ConsentInputDialog extends DialogWrapper {
             return;
         }
 
-        if (watchEmail.isEmpty() || jiraEmail.isEmpty()) {
-            Messages.showErrorDialog("Please enter both Smartwatch and Jira emails for research data triangulation.", "Input Missing");
+        if (jiraEmail.isEmpty()) {
+            Messages.showErrorDialog("Please enter your Jira email for research data triangulation.", "Input Missing");
             return;
         }
 
-        if (!EmailValidator.isValid(watchEmail) || !EmailValidator.isValid(jiraEmail)) {
-            Messages.showErrorDialog("Please enter valid email addresses (e.g. name@example.com).", "Invalid Email");
+        if (!EmailValidator.isValid(jiraEmail)) {
+            Messages.showErrorDialog("Please enter a valid email address (e.g. name@example.com).", "Invalid Email");
             return;
         }
 
         if (project != null) {
-            TelemetrySessionState.getInstance(project).setSessionData(autoGitEmail, watchEmail, jiraEmail, true);
+            TelemetrySessionState.getInstance(project).setSessionData(autoGitEmail, jiraEmail, true);
         }
 
         super.doOKAction();
@@ -85,7 +93,7 @@ public class ConsentInputDialog extends DialogWrapper {
     @Override
     public void doCancelAction() {
         if (project != null) {
-            TelemetrySessionState.getInstance(project).setSessionData("", "", "", false);
+            TelemetrySessionState.getInstance(project).setSessionData("", "", false);
         }
         super.doCancelAction();
     }

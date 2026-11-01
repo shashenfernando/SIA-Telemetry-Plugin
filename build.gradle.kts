@@ -18,6 +18,7 @@ repositories {
 // Read more: https://plugins.jetbrains.com/docs/intellij/tools-intellij-platform-gradle-plugin.html
 dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
+    testImplementation("junit:junit:4.13.2")
 
     intellijPlatform {
         create("IC", "2025.1.4.1")
@@ -45,6 +46,13 @@ tasks {
     withType<JavaCompile> {
         sourceCompatibility = "21"
         targetCompatibility = "21"
+    }
+
+    // Dev sandbox: tell ConfigResolver to also read application.local.properties.
+    // buildPlugin (production artifact) never sets this, so that file is
+    // never consulted outside a local runIde session.
+    named<JavaExec>("runIde") {
+        systemProperty("sia.telemetry.env", "local")
     }
 }
 

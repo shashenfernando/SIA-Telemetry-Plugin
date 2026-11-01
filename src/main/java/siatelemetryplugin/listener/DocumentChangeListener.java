@@ -59,9 +59,12 @@ public class DocumentChangeListener implements DocumentListener {
             // Multi-char inline insertion (no newlines)
             double charsPerSec = timeTaken > 0 ? (newText.length() / (timeTaken / 1000.0)) : newText.length();
 
-            // Only classify as AI if NOT a paste AND exceeds realistic AI burst thresholds
+            // Fast/bulk insertion that is NOT a confirmed paste. Origin cannot
+            // be reliably determined here (it is neither a confirmed AI accept
+            // action — see AiCompletionListener — nor a confirmed human paste),
+            // so it is tracked as unattributed rather than assumed manual or AI.
             if (!isPaste && (charsPerSec > 100.0 || newText.length() > 800)) {
-                collector.recordBulkAiInsertion(newText.length(), timeTaken);
+                collector.recordUnattributedBulkInsertion(newText.length(), timeTaken);
             } else {
                 // Manual: paste, snippet, or normal typing
                 int estimatedLines = Math.max(0, newText.length() / 60);

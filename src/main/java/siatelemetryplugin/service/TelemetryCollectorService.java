@@ -9,9 +9,11 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Thread-safe, focus-gated telemetry metric accumulator.
@@ -30,31 +32,35 @@ public final class TelemetryCollectorService {
     // ── AI vs manual typing classifier ────────────────────────────────────────
     private final AtomicInteger manualLinesAdded  = new AtomicInteger(0);
     private final AtomicInteger aiGeneratedLines  = new AtomicInteger(0);
+    /**
+     * Lines added by a bulk/fast insertion whose origin could NOT be reliably
+     * classified as either a confirmed AI acceptance (see
+     * {@link siatelemetryplugin.listener.AiCompletionListener}) or a confirmed
+     * human paste. Per the research proposal, ambiguous-origin changes must
+     * never be forced into "manual" or "AI" — they are tracked separately so
+     * downstream analysis is not biased by an unverifiable assumption.
+     */
+    private final AtomicInteger unattributedLinesAdded = new AtomicInteger(0);
 
     // ── Cognitive / hesitation ────────────────────────────────────────────────
     private final AtomicInteger hesitationCount  = new AtomicInteger(0);
 
     // ── AI Comprehension Struggle Index ───────────────────────────────────────
-    // Triggered when developer receives AI-generated code but shows signs of
-    // inability to understand it: prolonged reading pause, immediate deletion,
-    // or error spike within a short window after the AI insertion.
+    // A BEHAVIORAL INDICATOR only (never proof the developer failed to
+    // understand the code): emitted exactly once per reliably-AI-attributed
+    // insertion event when the ACTIVE caret-confirmed inspection time before
+    // the first subsequent edit exceeds (session median * configurable
+    // multiplier). All timing/windowing/median logic lives in
+    // {@link siatelemetryplugin.listener.AiInsertionTrackingService}, which
+    // is the sole caller of {@link #incrementAiComprehensionStruggleCount()}.
     private final AtomicInteger aiComprehensionStruggleCount = new AtomicInteger(0);
+    // Incremented ONLY by confirmed, explicit dismiss/reject actions from a
+    // supported AI integration (see AiCompletionListener.DISMISS_ACTIONS).
+    // Never inferred from ordinary code deletion or manual editing.
     private final AtomicInteger aiCodeRejectionCount         = new AtomicInteger(0);
+    // Incremented ONLY by AiInsertionTrackingService.onErrorCountChanged(),
+    // at most once per AI insertion event, within a strict 2-minute window.
     private final AtomicInteger aiPostInsertionErrorSpikes   = new AtomicInteger(0);
-
-    /** Timestamp of the most recent AI-classified burst insertion (ms). */
-    private volatile long lastAiInsertionTimestamp = 0;
-    /** Line count of the most recent AI burst insertion — used for deletion matching. */
-    private volatile int  lastAiInsertionLineCount = 0;
-    /** Error count snapshot captured immediately after the last AI insertion. */
-    private volatile int  errorCountAtLastAiInsertion = 0;
-    /** Whether we are currently in the AI post-insertion monitoring window. */
-    private volatile boolean monitoringAiPostInsertion = false;
-
-    /** Max window (ms) to watch for struggle signals after an AI insertion. */
-    private static final long AI_REVIEW_WINDOW_MS     = 90_000L;
-    /** Reading pause ≥ 10s after AI insertion = comprehension struggle signal. */
-    private static final long AI_READING_PAUSE_MIN_MS = 10_000L;
 
     /**
      * Set by CopyPasteTrackingListener immediately before a paste action fires
@@ -85,11 +91,22 @@ public final class TelemetryCollectorService {
     private final AtomicLong activeCodingSeconds    = new AtomicLong(0);
     private final AtomicLong lastActivityTimestamp  = new AtomicLong(System.currentTimeMillis());
 
-    /** Inactivity > 60 s is not counted as active coding time. */
-    private static final long IDLE_THRESHOLD_MS  = 60_000L;
+    /**
+     * Session boundary gap, per the study proposal's approach (Smith et al.):
+     * an idle period of 5 minutes or more ends the current coding session.
+     * A gap below this threshold is still counted as active coding time;
+     * a gap at/above it is NOT counted as active time and starts a new
+     * session (new {@link #sessionId}).
+     */
+    private static final long SESSION_IDLE_GAP_MS = 5 * 60 * 1000L;
     /** Pauses between 5–60 s qualify as logic hesitation events. */
     private static final long HESITATION_MIN_MS  = 5_000L;
     private static final long HESITATION_MAX_MS  = 60_000L;
+
+    /** Identifies the current coding session so the backend can group telemetry by session. */
+    private final AtomicReference<String> sessionId = new AtomicReference<>(UUID.randomUUID().toString());
+    /** Timestamp (ms) the current session started. */
+    private volatile long sessionStartTimestamp = System.currentTimeMillis();
 
     public TelemetryCollectorService(@NotNull Project project) {
         this.project = project;
@@ -117,28 +134,39 @@ public final class TelemetryCollectorService {
         long last = lastActivityTimestamp.getAndSet(now);
         long gap  = now - last;
 
-        if (gap > 0 && gap <= IDLE_THRESHOLD_MS) {
+        if (gap >= SESSION_IDLE_GAP_MS) {
+            // Idle gap reached/exceeded the 5-minute session boundary threshold:
+            // the previous session has ended and this activity begins a new one.
+            // The idle gap itself is never counted as active coding time.
+            startNewSession(now);
+        } else if (gap > 0) {
             activeCodingSeconds.addAndGet(gap / 1000);
         }
 
         if (gap >= HESITATION_MIN_MS && gap <= HESITATION_MAX_MS) {
             hesitationCount.incrementAndGet();
         }
-
-        // AI comprehension struggle: prolonged reading pause (≥10s) immediately
-        // after an AI burst insertion and still within the 90s monitoring window.
-        if (monitoringAiPostInsertion) {
-            long sinceAiInsertion = now - lastAiInsertionTimestamp;
-            if (sinceAiInsertion <= AI_REVIEW_WINDOW_MS) {
-                if (gap >= AI_READING_PAUSE_MIN_MS) {
-                    aiComprehensionStruggleCount.incrementAndGet();
-                }
-            } else {
-                // Window expired — disarm
-                monitoringAiPostInsertion = false;
-            }
-        }
     }
+
+    /**
+     * Starts a new session after a ≥5-minute idle gap (session boundary).
+     * Does not discard accumulated metric counters — those still belong to
+     * the current flush cycle — only the session identity/timing markers
+     * are rotated so the backend can distinguish the two sessions.
+     *
+     * Also resets the AI comprehension-struggle session state (per-session
+     * median of active-inspection durations, and any in-flight, unfinished
+     * inspection windows) in {@code AiInsertionTrackingService}, since that
+     * state must never be carried across a session boundary.
+     */
+    private void startNewSession(long now) {
+        sessionId.set(UUID.randomUUID().toString());
+        sessionStartTimestamp = now;
+        siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project).resetSessionState();
+    }
+
+    public String getSessionId() { return sessionId.get(); }
+    public long getSessionStartTimestamp() { return sessionStartTimestamp; }
 
     // ── Line-change recording ─────────────────────────────────────────────────
 
@@ -146,29 +174,43 @@ public final class TelemetryCollectorService {
      * Called by {@link siatelemetryplugin.listener.AiCompletionListener} when the
      * developer presses Tab/Enter to accept an AI inline suggestion.
      * This is the EXACT, reliable source for AI-generated line counts.
+     *
+     * Does NOT itself arm any struggle/rejection/error-spike tracking — that
+     * is the responsibility of {@link siatelemetryplugin.listener.AiInsertionTrackingService#onAiInsertionAccepted},
+     * called separately by {@code AiCompletionListener} with the actual
+     * inserted text range so inspection time can be measured accurately.
      */
     public void recordAiAcceptance(int linesAccepted) {
         if (!isActive() || linesAccepted <= 0) return;
         addedLines.addAndGet(linesAccepted);
         aiGeneratedLines.addAndGet(linesAccepted);
         registerUserActivity();
-
-        // Arm the post-insertion monitoring window to detect comprehension struggle
-        lastAiInsertionTimestamp = System.currentTimeMillis();
-        lastAiInsertionLineCount = linesAccepted;
-        errorCountAtLastAiInsertion = errorCount.get();
-        monitoringAiPostInsertion = true;
     }
 
     /**
      * Called by {@link siatelemetryplugin.listener.AiCompletionListener} when the
      * developer presses Escape or otherwise dismisses an AI inline suggestion.
-     * This is the EXACT, reliable source for AI rejection counts.
+     * This is the ONLY source of AI rejection counts: a confirmed, explicit
+     * dismiss action from a supported AI integration. Ordinary code deletion,
+     * manual editing, or simply ignoring a suggestion must NEVER be inferred
+     * as a rejection (see incrementDeletedLines, which intentionally does not
+     * touch this counter).
      */
     public void recordAiRejection() {
         if (!isActive()) return;
         aiCodeRejectionCount.incrementAndGet();
-        monitoringAiPostInsertion = false; // Dismissed — disarm window
+    }
+
+    /** Incremented only by {@code AiInsertionTrackingService} once per AI insertion event, per its median/multiplier classification. */
+    public void incrementAiComprehensionStruggleCount() {
+        if (!isActive()) return;
+        aiComprehensionStruggleCount.incrementAndGet();
+    }
+
+    /** Incremented only by {@code AiInsertionTrackingService.onErrorCountChanged}, at most once per AI insertion event, within its 2-minute window. */
+    public void incrementAiPostInsertionErrorSpikes() {
+        if (!isActive()) return;
+        aiPostInsertionErrorSpikes.incrementAndGet();
     }
 
     /**
@@ -197,39 +239,32 @@ public final class TelemetryCollectorService {
     }
 
     /**
-     * Records a large bulk character insertion (no newlines, >800 chars) as manual.
-     * Previously this was the heuristic AI classifier, but AI detection is now
-     * handled accurately by {@link siatelemetryplugin.listener.AiCompletionListener}
-     * via action interception. This fallback now correctly classifies such events
-     * (e.g. large template expansions, imports) as manual to avoid false positives.
+     * Records a large/fast bulk character insertion (no newlines, >800 chars,
+     * or >100 chars/sec) whose origin cannot be reliably determined: it is
+     * neither a confirmed AI acceptance (see {@link siatelemetryplugin.listener.AiCompletionListener})
+     * nor a confirmed human paste (clipboard-flagged). Forcing such ambiguous
+     * events into "manual" would bias the manual/AI split with an unverifiable
+     * assumption, so they are tracked separately as unattributed instead.
      */
-    public void recordBulkAiInsertion(int charCount, long timeTakenMs) {
+    public void recordUnattributedBulkInsertion(int charCount, long timeTakenMs) {
         if (!isActive() || charCount <= 0) return;
         int estimatedLines = Math.max(1, charCount / 60);
         addedLines.addAndGet(estimatedLines);
-        manualLinesAdded.addAndGet(estimatedLines);
+        unattributedLinesAdded.addAndGet(estimatedLines);
         registerUserActivity();
     }
 
+    /**
+     * Records line deletions. Deliberately does NOT infer AI rejection or
+     * comprehension struggle from deletion size/timing: deleting code
+     * (including refactors of recently-accepted AI code) is ordinary editing,
+     * not a confirmed rejection signal. See {@link #recordAiRejection()} for
+     * the only reliable source of rejection counts.
+     */
     public void incrementDeletedLines(int count) {
         if (!isActive() || count <= 0) return;
         deletedLines.addAndGet(count);
         registerUserActivity();
-
-        // AI rejection: developer deletes a block similar in size to the AI insertion
-        // within the 90-second monitoring window → signals the code was reviewed but rejected.
-        if (monitoringAiPostInsertion && lastAiInsertionLineCount > 0) {
-            long sinceAiInsertion = System.currentTimeMillis() - lastAiInsertionTimestamp;
-            if (sinceAiInsertion <= AI_REVIEW_WINDOW_MS) {
-                double deletionRatio = (double) count / lastAiInsertionLineCount;
-                // Deletion covers ≥50% of the AI-inserted block → rejection
-                if (deletionRatio >= 0.5) {
-                    aiCodeRejectionCount.incrementAndGet();
-                    aiComprehensionStruggleCount.incrementAndGet();
-                    monitoringAiPostInsertion = false; // Rejection recorded — disarm
-                }
-            }
-        }
     }
 
     public void incrementRapidDeletions() {
@@ -297,25 +332,18 @@ public final class TelemetryCollectorService {
 
     // ── Error / debug ─────────────────────────────────────────────────────────
 
+    /**
+     * Sets the live compile/analysis error count gauge. This is a point-in-time
+     * reading, not an additive accumulator (see {@link #snapshotAndReset()}).
+     * AI post-insertion error-spike detection is handled separately and more
+     * precisely by {@code AiInsertionTrackingService.onErrorCountChanged},
+     * which tracks a strict 2-minute window and a distinct error baseline
+     * per AI insertion event (avoiding the cross-contamination that a single
+     * shared baseline would cause when insertions overlap).
+     */
     public void setErrorCount(int count) {
         if (!isActive() || count < 0) return;
         errorCount.set(count);
-
-        // AI post-insertion error spike: new errors appeared after an AI burst insertion.
-        // A jump of ≥2 new errors within the monitoring window signals the AI code
-        // introduced compile/analysis failures the developer now has to resolve.
-        if (monitoringAiPostInsertion) {
-            long sinceAiInsertion = System.currentTimeMillis() - lastAiInsertionTimestamp;
-            if (sinceAiInsertion <= AI_REVIEW_WINDOW_MS) {
-                int newErrors = count - errorCountAtLastAiInsertion;
-                if (newErrors >= 2) {
-                    aiPostInsertionErrorSpikes.incrementAndGet();
-                    aiComprehensionStruggleCount.incrementAndGet();
-                }
-            } else {
-                monitoringAiPostInsertion = false;
-            }
-        }
     }
 
     public void addDebugMinutes(int minutes) {
@@ -344,6 +372,7 @@ public final class TelemetryCollectorService {
     public int getRapidDeletionCount() { return rapidDeletionCount.get(); }
     public int getManualLinesAdded()   { return manualLinesAdded.get(); }
     public int getAiGeneratedLines()   { return aiGeneratedLines.get(); }
+    public int getUnattributedLinesAdded() { return unattributedLinesAdded.get(); }
     public int getHesitationCount()    { return hesitationCount.get(); }
     public int getBackspaceCount()     { return backspaceCount.get(); }
     public int getDeleteKeyCount()     { return deleteKeyCount.get(); }
@@ -365,34 +394,106 @@ public final class TelemetryCollectorService {
         return secs < 60 ? (secs > 0 ? 1 : 0) : (int) (secs / 60);
     }
 
-    // ── Reset after successful flush ──────────────────────────────────────────
+    // ── Snapshot-and-reset (used for telemetry dispatch) ──────────────────────
 
-    public synchronized void resetMetrics() {
-        addedLines.set(0);
-        deletedLines.set(0);
-        rapidDeletionCount.set(0);
-        manualLinesAdded.set(0);
-        aiGeneratedLines.set(0);
-        hesitationCount.set(0);
-        backspaceCount.set(0);
-        deleteKeyCount.set(0);
-        copyCount.set(0);
-        cutCount.set(0);
-        pasteCount.set(0);
-        pastedCharCount.set(0);
-        fileSwitchCount.set(0);
-        errorCount.set(0);
-        debugMinutes.set(0);
+    /**
+     * Immutable point-in-time copy of all accumulator metrics, taken atomically
+     * by {@link #snapshotAndReset()}. Sending/merging/persisting this snapshot
+     * (rather than reading live, still-mutating counters) is what guarantees
+     * telemetry batches are never silently lost or double-counted: once a
+     * snapshot is taken, the live counters immediately start accumulating the
+     * *next* batch from zero, independent of whatever happens to this batch
+     * (successful send, retry, or offline persistence) afterwards.
+     */
+    public static final class MetricsSnapshot {
+        public final int addedLines, deletedLines, rapidDeletionCount, manualLinesAdded, aiGeneratedLines,
+                hesitationCount, backspaceCount, deleteKeyCount, copyCount, cutCount, pasteCount,
+                pastedCharCount, fileSwitchCount, errorCount, debugMinutes, activeMinutes,
+                aiComprehensionStruggleCount, aiCodeRejectionCount, aiPostInsertionErrorSpikes,
+                unattributedLinesAdded;
+        public final boolean isAfterHours, isWeekend;
+        public final String sessionId;
+        public final long timestamp;
 
-        aiComprehensionStruggleCount.set(0);
-        aiCodeRejectionCount.set(0);
-        aiPostInsertionErrorSpikes.set(0);
-        monitoringAiPostInsertion = false;
-        lastAiInsertionTimestamp  = 0;
-        lastAiInsertionLineCount  = 0;
-        errorCountAtLastAiInsertion = 0;
+        private MetricsSnapshot(int addedLines, int deletedLines, int rapidDeletionCount, int manualLinesAdded,
+                                 int aiGeneratedLines, int hesitationCount, int backspaceCount, int deleteKeyCount,
+                                 int copyCount, int cutCount, int pasteCount, int pastedCharCount,
+                                 int fileSwitchCount, int errorCount, int debugMinutes, int activeMinutes,
+                                 int aiComprehensionStruggleCount, int aiCodeRejectionCount,
+                                 int aiPostInsertionErrorSpikes, int unattributedLinesAdded,
+                                 boolean isAfterHours, boolean isWeekend,
+                                 String sessionId, long timestamp) {
+            this.addedLines = addedLines;
+            this.deletedLines = deletedLines;
+            this.rapidDeletionCount = rapidDeletionCount;
+            this.manualLinesAdded = manualLinesAdded;
+            this.aiGeneratedLines = aiGeneratedLines;
+            this.hesitationCount = hesitationCount;
+            this.backspaceCount = backspaceCount;
+            this.deleteKeyCount = deleteKeyCount;
+            this.copyCount = copyCount;
+            this.cutCount = cutCount;
+            this.pasteCount = pasteCount;
+            this.pastedCharCount = pastedCharCount;
+            this.fileSwitchCount = fileSwitchCount;
+            this.errorCount = errorCount;
+            this.debugMinutes = debugMinutes;
+            this.activeMinutes = activeMinutes;
+            this.aiComprehensionStruggleCount = aiComprehensionStruggleCount;
+            this.aiCodeRejectionCount = aiCodeRejectionCount;
+            this.aiPostInsertionErrorSpikes = aiPostInsertionErrorSpikes;
+            this.unattributedLinesAdded = unattributedLinesAdded;
+            this.isAfterHours = isAfterHours;
+            this.isWeekend = isWeekend;
+            this.sessionId = sessionId;
+            this.timestamp = timestamp;
+        }
+    }
 
-        activeCodingSeconds.set(0);
+    /**
+     * Atomically captures the current metric totals and zeroes the live
+     * accumulators for the next batch. Must be called exactly once per
+     * dispatch attempt (see {@code BackendHttpService}, which guards against
+     * concurrent/overlapping calls) so that no batch of counts is ever
+     * captured twice (duplication) or dropped (loss).
+     *
+     * {@code errorCount} is a live gauge (current analyzer error count), not
+     * an additive accumulator, so it is read but intentionally NOT reset —
+     * resetting it would incorrectly report zero errors even while real
+     * errors remain unresolved in the editor.
+     */
+    public synchronized MetricsSnapshot snapshotAndReset() {
+        long secs = activeCodingSeconds.getAndSet(0);
+        int activeMinutes = secs < 60 ? (secs > 0 ? 1 : 0) : (int) (secs / 60);
+
+        MetricsSnapshot snapshot = new MetricsSnapshot(
+                addedLines.getAndSet(0),
+                deletedLines.getAndSet(0),
+                rapidDeletionCount.getAndSet(0),
+                manualLinesAdded.getAndSet(0),
+                aiGeneratedLines.getAndSet(0),
+                hesitationCount.getAndSet(0),
+                backspaceCount.getAndSet(0),
+                deleteKeyCount.getAndSet(0),
+                copyCount.getAndSet(0),
+                cutCount.getAndSet(0),
+                pasteCount.getAndSet(0),
+                pastedCharCount.getAndSet(0),
+                fileSwitchCount.getAndSet(0),
+                errorCount.get(), // gauge — not reset
+                debugMinutes.getAndSet(0),
+                activeMinutes,
+                aiComprehensionStruggleCount.getAndSet(0),
+                aiCodeRejectionCount.getAndSet(0),
+                aiPostInsertionErrorSpikes.getAndSet(0),
+                unattributedLinesAdded.getAndSet(0),
+                isAfterHours(),
+                isWeekend(),
+                sessionId.get(),
+                System.currentTimeMillis()
+        );
+
         lastActivityTimestamp.set(System.currentTimeMillis());
+        return snapshot;
     }
 }
