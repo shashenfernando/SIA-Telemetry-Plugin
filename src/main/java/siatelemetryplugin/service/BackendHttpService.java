@@ -10,6 +10,7 @@ import com.intellij.openapi.components.Service;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.project.Project;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import siatelemetryplugin.settings.AppSettingsState;
 import siatelemetryplugin.state.TelemetrySessionState;
 import siatelemetryplugin.util.EmailHasher;
@@ -155,6 +156,10 @@ public final class BackendHttpService {
                             if (throwable == null && response != null && isSuccessStatus(response.statusCode())) {
                                 // Confirmed delivery — and only now — clear the durable queue.
                                 clearOfflinePayload(project);
+                                // Best-effort, defensive display-only parse of any
+                                // backend-provided well-being status. Never required
+                                // for correctness of delivery accounting above.
+                                tryRecordWellbeingStatus(project, response.body());
                             }
                             // Non-2xx or network failure: the merged payload
                             // remains persisted offline and will be retried
@@ -172,6 +177,40 @@ public final class BackendHttpService {
 
     private static boolean isSuccessStatus(int status) {
         return status == 200 || status == 201 || status == 202 || status == 204;
+    }
+
+    /**
+     * Known candidate field names a SIA-Core response MIGHT use to carry a
+     * short, developer-facing well-being status label. The exact backend
+     * contract is not available to this codebase (see
+     * API_CONTRACT_CHECKLIST.md — marked "pending verification"), so this is
+     * a defensive, best-effort lookup: if none of these keys are present, or
+     * the body is not valid JSON, no status is recorded and the tool window
+     * simply shows "Not available". This must never be treated as a
+     * confirmed/validated integration.
+     */
+    private static final String[] WELLBEING_STATUS_FIELD_CANDIDATES = {
+            "wellbeingStatus", "wellBeingStatus", "status", "riskLevel"
+    };
+
+    private void tryRecordWellbeingStatus(@NotNull Project project, @Nullable String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) return;
+        try {
+            JsonElement parsed = JsonParser.parseString(responseBody);
+            if (!parsed.isJsonObject()) return;
+            JsonObject obj = parsed.getAsJsonObject();
+            for (String field : WELLBEING_STATUS_FIELD_CANDIDATES) {
+                JsonElement value = obj.get(field);
+                if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+                    WellbeingStatusHolder.getInstance(project).recordStatus(value.getAsString());
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            // Not JSON, or an unexpected shape — this is a display-only,
+            // best-effort feature, so it fails silently rather than risking
+            // any impact on the delivery-accounting guarantees above.
+        }
     }
 
     // ── Payload construction ──────────────────────────────────────────────────

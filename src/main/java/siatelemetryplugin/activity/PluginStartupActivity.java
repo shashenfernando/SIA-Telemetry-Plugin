@@ -27,6 +27,16 @@ public class PluginStartupActivity implements ProjectActivity {
         // Restore persisted consent from previous session
         sessionState.restorePersistedConsent();
 
+        // Automated tests (BasePlatformTestCase etc.) run the IDE in headless
+        // unit-test mode, where DialogWrapper cannot be shown modally at all
+        // (showAndGet() throws IllegalStateException in that environment).
+        // Test classes are responsible for setting up their own
+        // TelemetrySessionState/listener wiring directly, so the consent
+        // prompt must never attempt to display in this mode.
+        if (ApplicationManager.getApplication().isUnitTestMode()) {
+            return Unit.INSTANCE;
+        }
+
         // Always prompt on every IDE/project startup so the user can confirm
         // or update identity emails (e.g. Jira email) that may change
         // between sessions. The dialog is pre-filled with previously stored

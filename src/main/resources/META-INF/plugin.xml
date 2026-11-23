@@ -38,6 +38,14 @@
 
         <!-- Startup: show consent dialog, initialize services -->
         <postStartupActivity implementation="siatelemetryplugin.activity.PluginStartupActivity"/>
+
+        <!-- Local, read-only developer visibility into collection status and
+             (if available) backend-provided well-being status, per research
+             proposal Section 4.8.2. No local ML/scoring is performed. -->
+        <toolWindow id="SIA Telemetry"
+                    anchor="right"
+                    factoryClass="siatelemetryplugin.ui.TelemetryToolWindowFactory"
+                    icon="AllIcons.Toolwindows.ToolWindowProfiler"/>
     </extensions>
 
     <applicationListeners>
@@ -66,5 +74,24 @@
         <listener class="siatelemetryplugin.listener.DebugSessionListener"
                   topic="com.intellij.xdebugger.XDebuggerManagerListener"/>
     </projectListeners>
+
+    <actions>
+        <!-- Visible, always-reachable controls for pausing collection and
+             withdrawing consent (Tools > SIA Telemetry), per study ethics
+             requirements: consent must be revocable at any time, not only
+             at the startup dialog. -->
+        <group id="SiaTelemetryPlugin.ToolsMenuGroup" text="SIA Telemetry" popup="true"
+               icon="AllIcons.Toolwindows.ToolWindowProfiler">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="SiaTelemetryPlugin.TogglePause"
+                    class="siatelemetryplugin.action.TogglePauseAction"
+                    text="Pause Telemetry Collection"
+                    description="Temporarily pause or resume telemetry collection without withdrawing consent"/>
+            <action id="SiaTelemetryPlugin.WithdrawConsent"
+                    class="siatelemetryplugin.action.WithdrawConsentAction"
+                    text="Withdraw Consent..."
+                    description="Withdraw consent, stop telemetry collection, clear local data, and view your research identifier for deletion requests"/>
+        </group>
+    </actions>
 
 </idea-plugin>

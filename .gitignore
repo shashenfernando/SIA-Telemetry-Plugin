@@ -1,5 +1,6 @@
 .gradle
 build/
+.intellijPlatform
 !gradle/wrapper/gradle-wrapper.jar
 !**/src/main/**/build/
 !**/src/test/**/build/
@@ -10,6 +11,8 @@ build/
 .idea/jarRepositories.xml
 .idea/compiler.xml
 .idea/libraries/
+.idea/workspace.xml
+.idea/copilot.data.migration*.xml
 *.iws
 *.iml
 *.ipr

@@ -110,6 +110,16 @@ public final class AiInsertionTrackingService implements Disposable, CaretListen
      */
     private static final long MAX_TRACKING_TTL_MS = 10 * 60 * 1000L;
 
+    /**
+     * Bounds {@link #sessionInspectionDurationsMs} so a single long-running,
+     * continuously-active session (no 5-minute idle gap for hours) cannot
+     * grow this list without limit. The median only needs a representative
+     * recent sample, not the full history, so once this cap is reached the
+     * oldest sample is dropped as each new one is added (sliding window).
+     * This is a performance/memory bound, not a research-semantics change.
+     */
+    private static final int MAX_SESSION_SAMPLES = 200;
+
     private final Project project;
 
     /** Currently open (not yet finalized) tracked AI insertion events. */
@@ -357,6 +367,9 @@ public final class AiInsertionTrackingService implements Disposable, CaretListen
         synchronized (sessionLock) {
             List<Long> priorDurations = new ArrayList<>(sessionInspectionDurationsMs);
             sessionInspectionDurationsMs.addLast(durationMs);
+            while (sessionInspectionDurationsMs.size() > MAX_SESSION_SAMPLES) {
+                sessionInspectionDurationsMs.pollFirst();
+            }
 
             if (!shouldClassifyAsStruggle(priorDurations, durationMs, minSamples, multiplier)) {
                 LOG.info("AI comprehension struggle: insufficient session data (" + priorDurations.size()
