@@ -146,6 +146,41 @@ public class TelemetryCollectorServiceTest extends BasePlatformTestCase {
                 0, collector.snapshotAndReset().addedLines);
     }
 
+    public void testEachSnapshotHasAUniqueStableSnapshotIdAndValidObservationWindow() {
+        collector.incrementAddedLines(1);
+        TelemetryCollectorService.MetricsSnapshot first = collector.snapshotAndReset();
+        collector.incrementAddedLines(1);
+        TelemetryCollectorService.MetricsSnapshot second = collector.snapshotAndReset();
+
+        assertTrue("snapshotId must be present", first.snapshotId != null && !first.snapshotId.isBlank());
+        assertNotEquals("Each snapshot must carry its own unique identifier", first.snapshotId, second.snapshotId);
+        assertTrue("observationEnd must not precede observationStart", first.observationEnd >= first.observationStart);
+        assertEquals("The next snapshot's observation window must start where the previous one ended",
+                first.observationEnd, second.observationStart);
+    }
+
+    /**
+     * Regression test for the known bug: periodic telemetry collection must
+     * NOT be treated as developer activity, i.e. {@code snapshotAndReset()}
+     * must never touch {@code lastActivityTimestamp}. Without this fix, a
+     * 60s collection tick would silently reset the idle timer and could mask
+     * a genuine developer idle period, preventing the 5-minute session
+     * boundary from ever being reached.
+     */
+    public void testSnapshotAndResetDoesNotResetTheActivityIdleTimer() throws Exception {
+        Field field = TelemetryCollectorService.class.getDeclaredField("lastActivityTimestamp");
+        field.setAccessible(true);
+        AtomicLong lastActivityTimestamp = (AtomicLong) field.get(collector);
+
+        long backdated = System.currentTimeMillis() - (6 * 60 * 1000L);
+        lastActivityTimestamp.set(backdated);
+
+        collector.snapshotAndReset(); // periodic collection tick — must be a no-op on activity timing
+
+        assertEquals("snapshotAndReset() must never update lastActivityTimestamp",
+                backdated, lastActivityTimestamp.get());
+    }
+
     /**
      * Verifies the 5-minute idle-gap session boundary WITHOUT a real-time
      * sleep: {@code lastActivityTimestamp} is backdated via reflection to

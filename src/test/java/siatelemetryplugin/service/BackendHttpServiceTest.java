@@ -1,5 +1,6 @@
 package siatelemetryplugin.service;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.intellij.credentialStore.CredentialAttributes;
 import com.intellij.ide.passwordSafe.PasswordSafe;
@@ -9,7 +10,6 @@ import siatelemetryplugin.state.TelemetrySessionState;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -20,22 +20,19 @@ import static org.junit.Assert.assertTrue;
  * Platform integration tests for {@link BackendHttpService} covering:
  *  - payload serialization correctness and privacy (every required field is
  *    present with the right value, and no raw-code/PII field ever appears),
- *  - the durable offline queue (persist/merge/clear) that guarantees no
- *    telemetry is lost or duplicated across delivery failures,
- *  - the overlapping-send guard.
+ *  - the durable, individually-identified offline snapshot queue
+ *    (enqueue/ack-removal/clear) that guarantees no observation is lost,
+ *    duplicated, or numerically merged with another interval.
  *
  * NOTE on scope: a full end-to-end test against a live SIA-Core endpoint
  * (real HTTPS network call, real retry-until-success) is intentionally NOT
  * included here — this plugin's test suite has no access to a running
  * SIA-Core instance, and the production code deliberately exposes no way to
- * redirect the backend URL at runtime (by design, to prevent an attacker or
- * misconfiguration from silently retargeting telemetry delivery). Instead,
- * the exact building blocks that together implement the "no loss, no
- * duplication" guarantee (buildPayload / mergeWithPendingOffline /
- * persist-then-clear-only-on-success) are exercised directly via reflection,
- * since they are private by design (see BackendHttpService class javadoc).
- * See API_CONTRACT_CHECKLIST.md for what remains "pending verification"
- * against the real backend.
+ * redirect the backend URL at runtime. Instead, the building blocks
+ * (buildPayload / enqueueSnapshot / loadQueue / removeAcknowledged) are
+ * exercised directly via reflection, since they are private by design. See
+ * API_CONTRACT_CHECKLIST.md for what remains "pending verification" against
+ * the real backend.
  */
 public class BackendHttpServiceTest extends BasePlatformTestCase {
 
@@ -102,6 +99,12 @@ public class BackendHttpServiceTest extends BasePlatformTestCase {
         assertEquals(snapshot.aiComprehensionStruggleCount, payload.get("aiComprehensionStruggleCount").getAsInt());
         assertEquals(snapshot.aiPostInsertionErrorSpikes, payload.get("aiPostInsertionErrorSpikes").getAsInt());
         assertEquals(snapshot.sessionId, payload.get("sessionId").getAsString());
+        assertEquals("Each payload must carry its own stable snapshot identifier",
+                snapshot.snapshotId, payload.get("snapshotId").getAsString());
+        assertEquals("observationStart must be an ISO-8601 UTC Instant string per the verified contract",
+                java.time.Instant.ofEpochMilli(snapshot.observationStart).toString(), payload.get("observationStart").getAsString());
+        assertEquals("observationEnd must be an ISO-8601 UTC Instant string per the verified contract",
+                java.time.Instant.ofEpochMilli(snapshot.observationEnd).toString(), payload.get("observationEnd").getAsString());
         assertTrue(payload.has("isAfterHours"));
         assertTrue(payload.has("isWeekend"));
         assertTrue(payload.has("timestamp"));
@@ -135,76 +138,156 @@ public class BackendHttpServiceTest extends BasePlatformTestCase {
         assertFalse(gitEmailHash.contains("example.com"));
     }
 
-    // ── Offline queue: no loss, no duplication across failures ────────────────
+    // ── Offline queue: individual snapshots, no numeric merging, no loss ──────
 
-    public void testPersistThenReadRoundTripsThroughEncryptedQueue() throws Exception {
-        invokePersistOfflinePayload("{\"addedLines\":5}");
-        String stored = readOfflineQueueDirectly();
-        assertEquals("{\"addedLines\":5}", stored);
+    public void testEnqueueThenLoadRoundTripsThroughEncryptedQueue() throws Exception {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("snapshotId", "abc-123");
+        payload.addProperty("addedLines", 5);
+        invokeEnqueueSnapshot(payload);
+
+        JsonArray queue = invokeLoadQueue();
+        assertEquals(1, queue.size());
+        assertEquals("abc-123", queue.get(0).getAsJsonObject().get("snapshotId").getAsString());
+        assertEquals(5, queue.get(0).getAsJsonObject().get("addedLines").getAsInt());
     }
 
-    public void testClearOfflinePayloadRemovesQueuedData() throws Exception {
-        invokePersistOfflinePayload("{\"addedLines\":5}");
-        invokeClearOfflinePayload();
-        assertNull("Clearing must fully remove the queued payload", readOfflineQueueDirectly());
+    public void testConsecutiveFailuresPreserveEachSnapshotIndependently() throws Exception {
+        JsonObject first = new JsonObject();
+        first.addProperty("snapshotId", "s1");
+        first.addProperty("addedLines", 5);
+        first.addProperty("errors", 1);
+        invokeEnqueueSnapshot(first);
+
+        JsonObject second = new JsonObject();
+        second.addProperty("snapshotId", "s2");
+        second.addProperty("addedLines", 3);
+        second.addProperty("errors", 2);
+        invokeEnqueueSnapshot(second);
+
+        JsonArray queue = invokeLoadQueue();
+        assertEquals("Each failed observation must remain queued as its own interval, never summed",
+                2, queue.size());
+        assertEquals(5, queue.get(0).getAsJsonObject().get("addedLines").getAsInt());
+        assertEquals(3, queue.get(1).getAsJsonObject().get("addedLines").getAsInt());
+        assertEquals("Point-in-time error gauges must never be summed across intervals",
+                1, queue.get(0).getAsJsonObject().get("errors").getAsInt());
     }
 
-    public void testMergeSumsNumericCountersAcrossConsecutiveFailures() throws Exception {
-        invokePersistOfflinePayload("{\"addedLines\":5,\"errors\":1,\"sessionId\":\"old-session\",\"timestamp\":100}");
+    public void testRemoveAcknowledgedRemovesOnlyTheMatchingSnapshot() throws Exception {
+        JsonObject first = new JsonObject();
+        first.addProperty("snapshotId", "s1");
+        invokeEnqueueSnapshot(first);
+        JsonObject second = new JsonObject();
+        second.addProperty("snapshotId", "s2");
+        invokeEnqueueSnapshot(second);
 
-        JsonObject newPayload = new JsonObject();
-        newPayload.addProperty("addedLines", 3);
-        newPayload.addProperty("errors", 2);
-        newPayload.addProperty("sessionId", "new-session");
-        newPayload.addProperty("timestamp", 200);
+        invokeRemoveAcknowledged("s1");
 
-        JsonObject merged = invokeMergeWithPendingOffline(newPayload);
-
-        assertEquals("Numeric counters must accumulate across failed deliveries, never overwrite",
-                8, merged.get("addedLines").getAsInt());
-        assertEquals(3, merged.get("errors").getAsInt());
-        assertEquals("Non-numeric fields must keep the newest value", "new-session", merged.get("sessionId").getAsString());
-        assertEquals("timestamp must never be summed — it always reflects the newest batch",
-                200, merged.get("timestamp").getAsLong());
+        JsonArray queue = invokeLoadQueue();
+        assertEquals(1, queue.size());
+        assertEquals("s2", queue.get(0).getAsJsonObject().get("snapshotId").getAsString());
     }
 
-    public void testMergeWithNoPendingPayloadReturnsNewPayloadUnchanged() throws Exception {
-        JsonObject newPayload = new JsonObject();
-        newPayload.addProperty("addedLines", 3);
+    public void testClearLocalQueueRemovesAllQueuedData() throws Exception {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("snapshotId", "s1");
+        invokeEnqueueSnapshot(payload);
 
-        JsonObject merged = invokeMergeWithPendingOffline(newPayload);
-        assertEquals(3, merged.get("addedLines").getAsInt());
+        service.clearLocalQueue(getProject());
+
+        assertNull("Clearing must fully remove the queued data", readOfflineQueueDirectly());
     }
 
-    public void testCorruptPendingPayloadIsDiscardedRatherThanBlockingDelivery() throws Exception {
-        invokePersistOfflinePayload("{not-valid-json");
+    public void testClearLocalQueueAlsoRemovesLegacyMergedPayloadStorage() throws Exception {
+        // Simulate a leftover pre-v2 merged payload record under the legacy key.
+        CredentialAttributes legacyAttrs = legacyOfflineQueueAttributes();
+        PasswordSafe.getInstance().setPassword(legacyAttrs, "{\"addedLines\":42}");
 
-        JsonObject newPayload = new JsonObject();
-        newPayload.addProperty("addedLines", 7);
+        service.clearLocalQueue(getProject());
 
-        JsonObject merged = invokeMergeWithPendingOffline(newPayload);
-        assertEquals("An unreadable queued payload must be dropped, not block the current batch",
-                7, merged.get("addedLines").getAsInt());
+        assertNull("Withdrawal must clear any leftover legacy-format queued data too",
+                PasswordSafe.getInstance().getPassword(legacyAttrs));
     }
 
-    // ── Overlapping-send guard ─────────────────────────────────────────────────
+    public void testRotateToBackPreservesSnapshotButLetsOthersBeAttemptedFirst() throws Exception {
+        JsonObject first = new JsonObject();
+        first.addProperty("snapshotId", "s1");
+        invokeEnqueueSnapshot(first);
+        JsonObject second = new JsonObject();
+        second.addProperty("snapshotId", "s2");
+        invokeEnqueueSnapshot(second);
 
-    public void testOverlappingSendIsSkippedWithoutTouchingTheOfflineQueue() throws Exception {
-        Field guardField = BackendHttpService.class.getDeclaredField("sendInProgress");
-        guardField.setAccessible(true);
-        AtomicBoolean guard = (AtomicBoolean) guardField.get(service);
-        guard.set(true); // simulate a dispatch already in flight
+        invokeRotateToBack("s1");
 
-        try {
-            service.sendTelemetryPayload(getProject());
-            assertNull("A skipped (overlapping) dispatch must not persist anything to the offline queue",
-                    readOfflineQueueDirectly());
-        } finally {
-            guard.set(false);
+        JsonArray queue = invokeLoadQueue();
+        assertEquals("A rotated (per-item validation failure) snapshot must never be discarded",
+                2, queue.size());
+        assertEquals("The rotated snapshot must move behind other pending snapshots",
+                "s2", queue.get(0).getAsJsonObject().get("snapshotId").getAsString());
+        assertEquals("s1", queue.get(1).getAsJsonObject().get("snapshotId").getAsString());
+    }
+
+    public void testCorruptQueueStorageIsDiscardedRatherThanBlockingDelivery() throws Exception {
+        PasswordSafe.getInstance().setPassword(offlineQueueAttributes(), "{not-valid-json");
+
+        JsonArray queue = invokeLoadQueue();
+        assertTrue("An unreadable queue must be treated as empty, not block future telemetry", queue.isEmpty());
+    }
+
+    public void testQueueIsBoundedAndDropsOldestWhenCapacityExceeded() throws Exception {
+        int max = readMaxQueueSize();
+        for (int i = 0; i < max + 5; i++) {
+            JsonObject payload = new JsonObject();
+            payload.addProperty("snapshotId", "s" + i);
+            invokeEnqueueSnapshot(payload);
         }
+        JsonArray queue = invokeLoadQueue();
+        assertEquals("Queue must be bounded to MAX_QUEUE_SIZE", max, queue.size());
+        assertEquals("The oldest entries must be dropped first, not the newest",
+                "s5", queue.get(0).getAsJsonObject().get("snapshotId").getAsString());
     }
 
-    // ── Reflection helpers (production methods are intentionally private) ────
+    public void testAckOutcomeAcknowledgesOnlyMatchingSnapshotIdWithSuccessEnvelope() throws Exception {
+        String body = "{\"code\":\"000\",\"object\":{\"status\":\"success\",\"message\":\"Observation recorded\"," +
+                "\"snapshotId\":\"obs-1\",\"duplicate\":false,\"availableAt\":\"2026-12-06T10:01:05Z\"}}";
+        assertEquals("ACKNOWLEDGED", invokeParseAckOutcome(body, "obs-1").toString());
+    }
+
+    public void testAckOutcomeTreatsDuplicateTrueAsValidAcknowledgement() throws Exception {
+        String body = "{\"code\":\"000\",\"object\":{\"status\":\"success\",\"snapshotId\":\"obs-1\",\"duplicate\":true}}";
+        assertEquals("ACKNOWLEDGED", invokeParseAckOutcome(body, "obs-1").toString());
+    }
+
+    public void testAckOutcomeRejectsOnSnapshotIdMismatch() throws Exception {
+        String body = "{\"code\":\"000\",\"object\":{\"status\":\"success\",\"snapshotId\":\"obs-OTHER\"}}";
+        assertEquals("MALFORMED", invokeParseAckOutcome(body, "obs-1").toString());
+    }
+
+    public void testAckOutcomeRejectsHttp200WithErrorStatus() throws Exception {
+        String body = "{\"code\":\"000\",\"object\":{\"status\":\"error\",\"snapshotId\":\"obs-1\"}}";
+        assertEquals("REJECTED", invokeParseAckOutcome(body, "obs-1").toString());
+    }
+
+    public void testAckOutcomeNeverAcknowledgesMalformedResponse() throws Exception {
+        assertEquals("MALFORMED", invokeParseAckOutcome("not json", "obs-1").toString());
+        assertEquals("MALFORMED", invokeParseAckOutcome("{}", "obs-1").toString());
+        assertEquals("MALFORMED", invokeParseAckOutcome("{\"code\":\"999\",\"object\":{\"status\":\"success\"}}", "obs-1").toString());
+    }
+
+    // ── Reflection helpers (production methods/constants are intentionally private) ──
+
+    private Object invokeParseAckOutcome(String body, String snapshotId) throws Exception {
+        Method m = BackendHttpService.class.getDeclaredMethod("parseAckOutcome", String.class, String.class);
+        m.setAccessible(true);
+        return m.invoke(null, body, snapshotId);
+    }
+
+    private int readMaxQueueSize() throws Exception {
+        Field f = BackendHttpService.class.getDeclaredField("MAX_QUEUE_SIZE");
+        f.setAccessible(true);
+        return f.getInt(null);
+    }
 
     private JsonObject invokeBuildPayload(TelemetryCollectorService.MetricsSnapshot snapshot) throws Exception {
         Method m = BackendHttpService.class.getDeclaredMethod("buildPayload",
@@ -213,25 +296,38 @@ public class BackendHttpServiceTest extends BasePlatformTestCase {
         return (JsonObject) m.invoke(service, snapshot, session, AppSettingsState.getInstance());
     }
 
-    private JsonObject invokeMergeWithPendingOffline(JsonObject newPayload) throws Exception {
-        Method m = BackendHttpService.class.getDeclaredMethod("mergeWithPendingOffline",
+    private void invokeEnqueueSnapshot(JsonObject payload) throws Exception {
+        Method m = BackendHttpService.class.getDeclaredMethod("enqueueSnapshot",
                 com.intellij.openapi.project.Project.class, JsonObject.class);
         m.setAccessible(true);
-        return (JsonObject) m.invoke(service, getProject(), newPayload);
+        m.invoke(service, getProject(), payload);
     }
 
-    private void invokePersistOfflinePayload(String json) throws Exception {
-        Method m = BackendHttpService.class.getDeclaredMethod("persistOfflinePayload",
+    private JsonArray invokeLoadQueue() throws Exception {
+        Method m = BackendHttpService.class.getDeclaredMethod("loadQueue", com.intellij.openapi.project.Project.class);
+        m.setAccessible(true);
+        return (JsonArray) m.invoke(service, getProject());
+    }
+
+    private void invokeRemoveAcknowledged(String snapshotId) throws Exception {
+        Method m = BackendHttpService.class.getDeclaredMethod("removeAcknowledged",
                 com.intellij.openapi.project.Project.class, String.class);
         m.setAccessible(true);
-        m.invoke(service, getProject(), json);
+        m.invoke(service, getProject(), snapshotId);
     }
 
-    private void invokeClearOfflinePayload() throws Exception {
-        Method m = BackendHttpService.class.getDeclaredMethod("clearOfflinePayload",
+    private void invokeRotateToBack(String snapshotId) throws Exception {
+        Method m = BackendHttpService.class.getDeclaredMethod("rotateToBack",
+                com.intellij.openapi.project.Project.class, String.class);
+        m.setAccessible(true);
+        m.invoke(service, getProject(), snapshotId);
+    }
+
+    private CredentialAttributes legacyOfflineQueueAttributes() throws Exception {
+        Method m = BackendHttpService.class.getDeclaredMethod("legacyOfflineQueueAttributes",
                 com.intellij.openapi.project.Project.class);
         m.setAccessible(true);
-        m.invoke(service, getProject());
+        return (CredentialAttributes) m.invoke(service, getProject());
     }
 
     private CredentialAttributes offlineQueueAttributes() throws Exception {
@@ -247,5 +343,6 @@ public class BackendHttpServiceTest extends BasePlatformTestCase {
 
     private void clearOfflineQueueDirectly() throws Exception {
         PasswordSafe.getInstance().setPassword(offlineQueueAttributes(), null);
+        PasswordSafe.getInstance().setPassword(legacyOfflineQueueAttributes(), null);
     }
 }

@@ -1,5 +1,6 @@
 package siatelemetryplugin.service;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -20,7 +21,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -38,26 +38,41 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *    stored encrypted via the OS native keychain (PasswordSafe), never in
  *    plain-text XML
  *
- * Delivery/accounting guarantees (no overlapping sends, no lost/duplicated data):
- *  - {@code sendInProgress} ensures at most one dispatch attempt runs at a
- *    time per project; a scheduler tick that fires while a previous attempt
- *    is still in flight is skipped rather than racing it.
- *  - Each dispatch attempt takes an atomic snapshot of the live counters
- *    ({@link TelemetryCollectorService#snapshotAndReset()}), so new activity
- *    recorded during the network round-trip is never included in (and
- *    therefore never lost from) the in-flight batch.
- *  - The snapshot is numerically merged (summed) with any previously
- *    undelivered offline payload BEFORE being persisted and sent, so a
- *    string of consecutive failures accumulates correctly instead of the
- *    newest failure silently overwriting/losing the previous one.
- *  - The merged payload is persisted to durable encrypted storage BEFORE the
- *    network call is attempted (crash-safety), and is cleared ONLY after a
- *    confirmed 2xx response — never speculatively.
+ * Delivery/accounting guarantees (no lost/duplicated data):
+ *  - Each scheduler tick independently captures an atomic snapshot of the
+ *    live counters ({@link TelemetryCollectorService#snapshotAndReset()})
+ *    and immediately appends it to a durable, per-snapshot offline queue —
+ *    this capture step is NEVER skipped or delayed by an in-flight network
+ *    request, so a slow/stuck delivery can never cause a scheduled
+ *    observation to be lost or merged into another one.
+ *  - {@code sendInProgress} only guards the network FLUSH loop (at most one
+ *    flush attempt runs at a time per project); it never blocks snapshot
+ *    capture/enqueueing.
+ *  - Every snapshot keeps its own {@code snapshotId}, observation
+ *    timestamps, and metric values — individually, for the lifetime of the
+ *    queue entry — rather than being numerically summed with other pending
+ *    snapshots. This preserves true per-interval temporal data required by
+ *    the ML V6 temporal feature pipeline, and keeps point-in-time gauges
+ *    (e.g. {@code errors}) from being incorrectly summed across intervals.
+ *  - A snapshot is persisted to durable encrypted storage BEFORE any network
+ *    call is attempted (crash-safety), and is removed from the queue ONLY
+ *    after a confirmed 2xx (acknowledged) response for that exact
+ *    {@code snapshotId} — never speculatively. Retries resend the identical
+ *    queued JSON (same snapshotId/timestamps/values) so the backend can rely
+ *    on {@code snapshotId} for idempotent duplicate handling.
  */
 @Service(Service.Level.PROJECT)
 public final class BackendHttpService {
 
     private static final Logger LOG = Logger.getInstance(BackendHttpService.class);
+
+    /** Verified SIA-Core telemetry ingestion endpoint path (relative to the configured backend base URL). */
+    static final String TELEMETRY_PATH = "/api/v1/sia/telemetry";
+
+    /** Upper bound on queued (undelivered) snapshots retained per project; oldest are dropped past this to bound local storage/privacy exposure. */
+    private static final int MAX_QUEUE_SIZE = 500;
+    /** Upper bound on snapshots flushed to the network per scheduler tick, so one tick cannot block indefinitely behind a large backlog. */
+    private static final int MAX_FLUSH_PER_TICK = 20;
 
     /**
      * Ensures the "pepper not configured" misconfiguration warning is logged
@@ -87,6 +102,30 @@ public final class BackendHttpService {
         return service;
     }
 
+    /**
+     * Shared, pre-configured HTTP client (HTTPS-only call sites, no redirect
+     * following) reused by the other verified SIA-Core API clients
+     * ({@link OlbiService}, {@link DeveloperWellbeingService}) so a second
+     * client with the same hardening is never duplicated.
+     */
+    @NotNull
+    HttpClient sharedHttpClient() {
+        return httpClient;
+    }
+
+    /** Sanitized bearer token (see {@link #sanitizeToken}), reused by other API clients. */
+    @Nullable
+    static String sanitizedJwt(@NotNull AppSettingsState settings) {
+        return sanitizeToken(settings.getJwtToken());
+    }
+
+    /**
+     * Captures the current 60s observation as an individually-queued
+     * snapshot (independent of network state), then kicks off a best-effort
+     * asynchronous flush of the durable queue. Safe to call even while a
+     * previous flush is still in flight: capture/enqueue is never skipped,
+     * only the network flush loop is guarded against overlap.
+     */
     public void sendTelemetryPayload(@NotNull Project project) {
         TelemetrySessionState session = TelemetrySessionState.getInstance(project);
         if (!session.isConsentGiven()) return;
@@ -103,115 +142,232 @@ public final class BackendHttpService {
         }
 
         AppSettingsState settings = AppSettingsState.getInstance();
-        String targetUrl = settings.getBackendUrl();
-        if (targetUrl == null || !targetUrl.toLowerCase().startsWith("https://")) return;
 
-        URI requestUri;
-        try {
-            requestUri = URI.create(targetUrl);
-        } catch (IllegalArgumentException e) {
-            return;
-        }
+        // Snapshot-and-reset: captures the current totals/timestamps/ID
+        // atomically and immediately zeroes the live counters so new
+        // activity accumulates independently of this observation.
+        TelemetryCollectorService collector = TelemetryCollectorService.getInstance(project);
+        TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
+        JsonObject payload = buildPayload(snapshot, session, settings);
 
-        // Prevent overlapping dispatch attempts (e.g. a 60s scheduler tick
-        // firing while the previous request is still in flight, or a
-        // shutdown-triggered flush racing a scheduled tick).
+        // Persist the individual snapshot durably BEFORE any network call is
+        // attempted (crash-safety): if the IDE crashes mid-request, this
+        // exact observation survives, untouched, for a later attempt.
+        enqueueSnapshot(project, payload);
+
+        flushQueue(project, settings);
+    }
+
+    /**
+     * Best-effort asynchronous delivery of queued snapshots, oldest first.
+     * Guarded so only one flush runs at a time per project; never blocks the
+     * caller (runs on a background executor) and never blocks snapshot
+     * capture in {@link #sendTelemetryPayload}.
+     */
+    private void flushQueue(@NotNull Project project, @NotNull AppSettingsState settings) {
+        URI requestUri = ApiUrlResolver.resolve(settings.getBackendUrl(), TELEMETRY_PATH);
+        if (requestUri == null) return;
+
         if (!sendInProgress.compareAndSet(false, true)) {
-            return;
+            return; // a flush is already running; the queue will be picked up by it or the next tick
         }
 
-        try {
-            TelemetryCollectorService collector = TelemetryCollectorService.getInstance(project);
+        String jwtToken = sanitizeToken(settings.getJwtToken());
+        com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService().execute(() -> {
+            try {
+                int delivered = 0;
+                // Bounds the number of distinct snapshots attempted this tick
+                // (not just successes), so a run of per-item validation
+                // failures (which rotate to the back rather than blocking
+                // the queue — see below) cannot spin indefinitely within one
+                // flush. Each already-attempted snapshotId is skipped on any
+                // further encounter this tick.
+                java.util.Set<String> attemptedThisTick = new java.util.HashSet<>();
 
-            // Snapshot-and-reset: captures the current totals atomically and
-            // immediately zeroes the live counters so new activity accumulates
-            // independently of this in-flight batch (no loss, no double count).
-            TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
-            JsonObject newPayload = buildPayload(snapshot, session, settings);
+                while (delivered < MAX_FLUSH_PER_TICK) {
+                    JsonArray queue = loadQueue(project);
+                    if (queue.isEmpty()) break;
 
-            // Merge with any previously undelivered payload so repeated
-            // failures accumulate correctly instead of overwriting each other.
-            JsonObject merged = mergeWithPendingOffline(project, newPayload);
-            String mergedJson = merged.toString();
-
-            // Persist durably BEFORE attempting the network call: if the IDE
-            // crashes mid-request, the batch survives for the next attempt.
-            persistOfflinePayload(project, mergedJson);
-
-            String jwtToken = sanitizeToken(settings.getJwtToken());
-            HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
-                    .uri(requestUri)
-                    .header("Content-Type", "application/json")
-                    .header("User-Agent", "SIATelemetryPlugin/1.0")
-                    .timeout(Duration.ofSeconds(10))
-                    .POST(HttpRequest.BodyPublishers.ofString(mergedJson));
-
-            if (jwtToken != null && !jwtToken.isBlank()) {
-                requestBuilder.header("Authorization", "Bearer " + jwtToken);
-            }
-
-            httpClient.sendAsync(requestBuilder.build(), HttpResponse.BodyHandlers.ofString())
-                    .whenComplete((response, throwable) -> {
-                        try {
-                            if (throwable == null && response != null && isSuccessStatus(response.statusCode())) {
-                                // Confirmed delivery — and only now — clear the durable queue.
-                                clearOfflinePayload(project);
-                                // Best-effort, defensive display-only parse of any
-                                // backend-provided well-being status. Never required
-                                // for correctness of delivery accounting above.
-                                tryRecordWellbeingStatus(project, response.body());
-                            }
-                            // Non-2xx or network failure: the merged payload
-                            // remains persisted offline and will be retried
-                            // (and further merged) on the next tick.
-                        } finally {
-                            sendInProgress.set(false);
+                    JsonObject next = null;
+                    for (int i = 0; i < queue.size(); i++) {
+                        JsonObject candidate = queue.get(i).getAsJsonObject();
+                        String candidateId = candidate.has("snapshotId") ? candidate.get("snapshotId").getAsString() : null;
+                        if (candidateId == null || !attemptedThisTick.contains(candidateId)) {
+                            next = candidate;
+                            break;
                         }
-                    });
-        } catch (Exception e) {
-            // Defensive: never leave the guard stuck set if something above throws.
-            sendInProgress.set(false);
-            LOG.warn("Telemetry dispatch failed before the request was sent", e);
-        }
+                    }
+                    if (next == null) break; // every remaining entry was already attempted this tick
+
+                    String snapshotId = next.has("snapshotId") ? next.get("snapshotId").getAsString() : null;
+                    if (snapshotId != null) attemptedThisTick.add(snapshotId);
+
+                    HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
+                            .uri(requestUri)
+                            .header("Content-Type", "application/json")
+                            .header("User-Agent", "SIATelemetryPlugin/1.0")
+                            .timeout(Duration.ofSeconds(10))
+                            .POST(HttpRequest.BodyPublishers.ofString(next.toString()));
+                    if (jwtToken != null && !jwtToken.isBlank()) {
+                        requestBuilder.header("Authorization", "Bearer " + jwtToken);
+                    }
+
+                    HttpResponse<String> response;
+                    try {
+                        response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+                    } catch (Exception networkFailure) {
+                        // Transient network failure: stop for this tick, the
+                        // queue is untouched and will be retried next tick.
+                        break;
+                    }
+
+                    if (isSuccessStatus(response.statusCode())) {
+                        // HTTP success alone is not acknowledgement: the
+                        // verified contract requires a parsed envelope with
+                        // code="000", object.status="success" (duplicate=true
+                        // is still a valid acknowledgement) and a matching
+                        // snapshotId before the queued entry is ever removed.
+                        AckOutcome outcome = parseAckOutcome(response.body(), snapshotId);
+                        switch (outcome) {
+                            case ACKNOWLEDGED -> {
+                                // Confirmed delivery for THIS snapshotId only — remove
+                                // only the acknowledged entry, never the whole queue,
+                                // so concurrently-enqueued newer snapshots survive.
+                                removeAcknowledged(project, snapshotId);
+                                delivered++;
+                                recordSyncStatus(project);
+                            }
+                            case REJECTED -> {
+                                // HTTP 200 with object.status="error" is NOT success:
+                                // rotate this snapshot to the back so other valid
+                                // queued snapshots are not blocked behind it.
+                                LOG.warn("Telemetry snapshot explicitly rejected by backend (status=error); moved to back of queue");
+                                rotateToBack(project, snapshotId);
+                            }
+                            case MALFORMED -> {
+                                // Never acknowledge a response that does not match
+                                // the verified envelope shape; stop this tick and
+                                // retry later rather than guessing at success.
+                                LOG.warn("Telemetry response did not match the verified envelope contract; will retry later");
+                            }
+                        }
+                        if (outcome == AckOutcome.MALFORMED) break;
+                    } else if (response.statusCode() == 401 || response.statusCode() == 403) {
+                        // Auth failure applies to the whole batch (same JWT
+                        // for every request this tick): stop immediately
+                        // rather than re-trying every queued item against a
+                        // token that will reject all of them identically.
+                        // Nothing is discarded; the entire queue remains and
+                        // will be retried once credentials are valid again.
+                        LOG.warn("Telemetry delivery rejected (HTTP " + response.statusCode() + "); will retry later without discarding data");
+                        break;
+                    } else if (response.statusCode() == 400 || response.statusCode() == 422) {
+                        // Validation failure specific to THIS snapshot only.
+                        // Rotating it to the back (instead of leaving it at
+                        // the head, or discarding it) ensures a single
+                        // permanently-invalid record can never block delivery
+                        // of every other valid snapshot queued behind it.
+                        LOG.warn("Telemetry snapshot rejected (HTTP " + response.statusCode() + "); moved to back of queue, other pending observations will still be attempted");
+                        rotateToBack(project, snapshotId);
+                    } else {
+                        // Other transient server error — retry later.
+                        break;
+                    }
+                }
+            } finally {
+                sendInProgress.set(false);
+            }
+        });
     }
 
     private static boolean isSuccessStatus(int status) {
         return status == 200 || status == 201 || status == 202 || status == 204;
     }
 
-    /**
-     * Known candidate field names a SIA-Core response MIGHT use to carry a
-     * short, developer-facing well-being status label. The exact backend
-     * contract is not available to this codebase (see
-     * API_CONTRACT_CHECKLIST.md — marked "pending verification"), so this is
-     * a defensive, best-effort lookup: if none of these keys are present, or
-     * the body is not valid JSON, no status is recorded and the tool window
-     * simply shows "Not available". This must never be treated as a
-     * confirmed/validated integration.
-     */
-    private static final String[] WELLBEING_STATUS_FIELD_CANDIDATES = {
-            "wellbeingStatus", "wellBeingStatus", "status", "riskLevel"
-    };
+    private enum AckOutcome { ACKNOWLEDGED, REJECTED, MALFORMED }
 
-    private void tryRecordWellbeingStatus(@NotNull Project project, @Nullable String responseBody) {
-        if (responseBody == null || responseBody.isBlank()) return;
+    /**
+     * Classifies an HTTP-success telemetry response against the verified
+     * envelope contract: {@code {"code":"000","object":{"status":"success"|
+     * "error","snapshotId":...}}}. Only {@code code=="000"} AND
+     * {@code object.status=="success"} AND a matching {@code snapshotId}
+     * is {@link AckOutcome#ACKNOWLEDGED} (duplicate=true is still a valid
+     * acknowledgement — it is not itself the status field). An explicit
+     * {@code object.status=="error"} is {@link AckOutcome#REJECTED}. Any
+     * other shape (parse failure, missing fields, non-"000" code without an
+     * explicit error status) is {@link AckOutcome#MALFORMED} and is never
+     * treated as success.
+     */
+    private static AckOutcome parseAckOutcome(@Nullable String body, @Nullable String snapshotId) {
+        JsonObject object = ApiEnvelope.parseSuccessObject(body);
+        if (object != null) {
+            String status = ApiEnvelope.getString(object, "status");
+            String ackSnapshotId = ApiEnvelope.getString(object, "snapshotId");
+            if ("success".equals(status) && snapshotId != null && snapshotId.equals(ackSnapshotId)) {
+                return AckOutcome.ACKNOWLEDGED;
+            }
+            if ("error".equals(status)) {
+                return AckOutcome.REJECTED;
+            }
+            return AckOutcome.MALFORMED;
+        }
+        // code != "000" (or unparsable): still check for an explicit
+        // object.status=="error" shape before giving up, since a validation
+        // rejection may legitimately carry a non-"000" code.
         try {
-            JsonElement parsed = JsonParser.parseString(responseBody);
-            if (!parsed.isJsonObject()) return;
-            JsonObject obj = parsed.getAsJsonObject();
-            for (String field : WELLBEING_STATUS_FIELD_CANDIDATES) {
-                JsonElement value = obj.get(field);
-                if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
-                    WellbeingStatusHolder.getInstance(project).recordStatus(value.getAsString());
-                    return;
+            JsonElement root = JsonParser.parseString(body == null ? "" : body);
+            if (root.isJsonObject() && root.getAsJsonObject().has("object")
+                    && root.getAsJsonObject().get("object").isJsonObject()) {
+                JsonObject obj = root.getAsJsonObject().getAsJsonObject("object");
+                if (obj.has("status") && "error".equals(ApiEnvelope.getString(obj, "status"))) {
+                    return AckOutcome.REJECTED;
                 }
             }
-        } catch (Exception e) {
-            // Not JSON, or an unexpected shape — this is a display-only,
-            // best-effort feature, so it fails silently rather than risking
-            // any impact on the delivery-accounting guarantees above.
+        } catch (Exception ignored) {
+            // falls through to MALFORMED
         }
+        return AckOutcome.MALFORMED;
     }
+
+    /**
+     * Moves the queue entry matching {@code snapshotId} to the end of the
+     * queue, preserving it (never discarded) while letting other pending
+     * snapshots be attempted ahead of it on subsequent iterations/ticks.
+     */
+    private synchronized void rotateToBack(@NotNull Project project, @Nullable String snapshotId) {
+        if (snapshotId == null || snapshotId.isBlank()) return;
+        JsonArray queue = loadQueue(project);
+        JsonObject moved = null;
+        JsonArray remaining = new JsonArray();
+        for (JsonElement element : queue) {
+            if (moved == null && element.isJsonObject() && element.getAsJsonObject().has("snapshotId")
+                    && snapshotId.equals(element.getAsJsonObject().get("snapshotId").getAsString())) {
+                moved = element.getAsJsonObject();
+            } else {
+                remaining.add(element);
+            }
+        }
+        if (moved != null) remaining.add(moved);
+        saveQueue(project, remaining);
+    }
+
+    private void recordSyncStatus(@NotNull Project project) {
+        int pending = loadQueue(project).size();
+        WellbeingStatusHolder.getInstance(project).recordSync(System.currentTimeMillis(), pending);
+    }
+
+    /**
+     * Legacy speculative response-field parsing (wellbeingStatus /
+     * wellBeingStatus / status / riskLevel) has been removed: the finalized
+     * SIA-Core prediction response contract is not yet verified against
+     * this codebase, so this plugin no longer guesses at or displays a
+     * fabricated well-being/risk label. {@link WellbeingStatusHolder} now
+     * only tracks genuinely-known, locally-verifiable facts (last
+     * successful sync time and pending queue size) — see
+     * {@link #recordSyncStatus(Project)} above. Displaying genuine OLBI
+     * predictions (exhaustion/disengagement) must only be added once the
+     * verified SIA-Core response contract is available.
+     */
 
     // ── Payload construction ──────────────────────────────────────────────────
 
@@ -237,6 +393,12 @@ public final class BackendHttpService {
                                     @NotNull TelemetrySessionState session,
                                     @NotNull AppSettingsState settings) {
         JsonObject payload = new JsonObject();
+
+        // Snapshot/temporal metadata (ML V6 temporal feature pipeline).
+        payload.addProperty("snapshotId",        snapshot.snapshotId);
+        // ISO-8601 UTC Instant strings (verified SIA-Core contract), not raw epoch millis.
+        payload.addProperty("observationStart",  java.time.Instant.ofEpochMilli(snapshot.observationStart).toString());
+        payload.addProperty("observationEnd",    java.time.Instant.ofEpochMilli(snapshot.observationEnd).toString());
 
         // Identity (hashed — never send plain-text PII over the network or
         // persist it on the backend; one-way HMAC-SHA256 digests only).
@@ -294,67 +456,133 @@ public final class BackendHttpService {
         return payload;
     }
 
-    // ── Offline fallback (durable queue, merge-on-retry) ──────────────────────
+    // ── Offline queue (individual, per-snapshot, no numeric merging) ─────────
 
+    /**
+     * New (v2) storage key: deliberately distinct from the legacy
+     * single-merged-payload key previously used by this service. This
+     * prevents a pre-existing legacy merged record (summed counters across
+     * an unknown number of failed intervals, with no valid per-interval
+     * temporal boundaries) from ever being silently reinterpreted as one or
+     * more fabricated 60-second observations under the new per-snapshot
+     * queue contract. Any such legacy record is simply left orphaned
+     * on-disk/in-keychain and is never read or migrated.
+     */
     private CredentialAttributes offlineQueueAttributes(@NotNull Project project) {
+        return new CredentialAttributes(CredentialAttributesKt.generateServiceName(
+                "SiaTelemetryPlugin", "OFFLINE_QUEUE_V2_" + project.getLocationHash()));
+    }
+
+    /** The pre-v2 single-merged-payload storage key, kept only so withdrawal can clear any leftover record under it. */
+    private CredentialAttributes legacyOfflineQueueAttributes(@NotNull Project project) {
         return new CredentialAttributes(CredentialAttributesKt.generateServiceName(
                 "SiaTelemetryPlugin", "OFFLINE_QUEUE_" + project.getLocationHash()));
     }
 
-    private void persistOfflinePayload(@NotNull Project project, @NotNull String payloadJson) {
-        PasswordSafe.getInstance().setPassword(offlineQueueAttributes(project), payloadJson);
+    /**
+     * Loads the durable queue of individually-persisted, not-yet-acknowledged
+     * snapshot payloads (oldest first). Returns an empty array — logging a
+     * warning rather than throwing — if the stored value is missing or is
+     * not valid JSON (e.g. corrupted storage), since a corrupted record
+     * cannot be safely recovered or reconstructed.
+     */
+    private JsonArray loadQueue(@NotNull Project project) {
+        String stored = PasswordSafe.getInstance().getPassword(offlineQueueAttributes(project));
+        if (stored == null || stored.isBlank()) return new JsonArray();
+        try {
+            JsonElement parsed = JsonParser.parseString(stored);
+            if (parsed.isJsonArray()) return parsed.getAsJsonArray();
+            LOG.warn("Offline telemetry queue storage was not a JSON array; discarding corrupted record");
+        } catch (Exception e) {
+            LOG.warn("Offline telemetry queue storage was unreadable/corrupted; discarding it", e);
+        }
+        return new JsonArray();
     }
 
-    private void clearOfflinePayload(@NotNull Project project) {
-        PasswordSafe.getInstance().setPassword(offlineQueueAttributes(project), null);
+    private void saveQueue(@NotNull Project project, @NotNull JsonArray queue) {
+        try {
+            PasswordSafe.getInstance().setPassword(offlineQueueAttributes(project), queue.toString());
+        } catch (Exception e) {
+            // Local persistence failure must never be silently treated as a
+            // successful delivery/enqueue — surface it so the caller cannot
+            // assume the snapshot is safely durable.
+            LOG.warn("Failed to persist offline telemetry queue locally", e);
+        }
     }
 
     /**
-     * Discards any locally queued (not-yet-delivered) telemetry batch for this
+     * Appends one individually-identified snapshot payload to the durable
+     * queue, preserving its own snapshotId/observation timestamps/metric
+     * values untouched (no numeric summing with other queued entries).
+     * Bounded to {@link #MAX_QUEUE_SIZE}: if exceeded, the OLDEST queued
+     * snapshot is dropped (with a warning) rather than growing the queue
+     * (and local privacy-sensitive data retention) without limit.
+     */
+    private synchronized void enqueueSnapshot(@NotNull Project project, @NotNull JsonObject payload) {
+        JsonArray queue = loadQueue(project);
+        queue.add(payload);
+        while (queue.size() > MAX_QUEUE_SIZE) {
+            queue.remove(0);
+            LOG.warn("Offline telemetry queue exceeded capacity (" + MAX_QUEUE_SIZE + "); dropped oldest queued observation");
+        }
+        saveQueue(project, queue);
+    }
+
+    /**
+     * Removes exactly the queue entry matching {@code snapshotId} (the one
+     * just confirmed/acknowledged by the backend), leaving every other
+     * queued entry — including any enqueued concurrently during the network
+     * round-trip — untouched. A {@code null}/blank snapshotId removes
+     * nothing, defensively.
+     */
+    private synchronized void removeAcknowledged(@NotNull Project project, @Nullable String snapshotId) {
+        if (snapshotId == null || snapshotId.isBlank()) return;
+        JsonArray queue = loadQueue(project);
+        JsonArray remaining = new JsonArray();
+        for (JsonElement element : queue) {
+            if (!element.isJsonObject() || !element.getAsJsonObject().has("snapshotId")
+                    || !snapshotId.equals(element.getAsJsonObject().get("snapshotId").getAsString())) {
+                remaining.add(element);
+            }
+        }
+        saveQueue(project, remaining);
+    }
+
+    /**
+     * Discards every locally queued (not-yet-delivered) snapshot for this
      * project. Called when the participant withdraws consent, so no further
      * attempt is made to send data collected before withdrawal. This only
      * affects data still on the local machine — see PRIVACY.md for the
      * documented process to request deletion of records already delivered
      * to the backend.
      */
+    /**
+     * Discards every locally queued (not-yet-delivered) snapshot for this
+     * project, under BOTH the current (v2, individual-snapshot) storage key
+     * and the legacy (pre-v2, merged-payload) storage key — a participant
+     * who withdraws consent must not leave any previously-queued data
+     * recoverable locally, regardless of which plugin version wrote it.
+     * Called when the participant withdraws consent, so no further attempt
+     * is made to send data collected before withdrawal. This only affects
+     * data still on the local machine — see PRIVACY.md for the documented
+     * process to request deletion of records already delivered to the
+     * backend.
+     */
     public void clearLocalQueue(@NotNull Project project) {
-        clearOfflinePayload(project);
+        try {
+            PasswordSafe.getInstance().setPassword(offlineQueueAttributes(project), null);
+        } catch (Exception e) {
+            LOG.warn("Failed to clear offline telemetry queue locally", e);
+        }
+        try {
+            PasswordSafe.getInstance().setPassword(legacyOfflineQueueAttributes(project), null);
+        } catch (Exception e) {
+            LOG.warn("Failed to clear legacy offline telemetry queue locally", e);
+        }
     }
 
-    /**
-     * Sums the numeric metric fields of any previously undelivered payload
-     * into {@code newPayload}, keeping identity/boolean/session/timestamp
-     * fields from the newest snapshot. This is what allows multiple
-     * consecutive delivery failures to accumulate correctly instead of the
-     * most recent failure silently discarding earlier queued counts.
-     */
-    private JsonObject mergeWithPendingOffline(@NotNull Project project, @NotNull JsonObject newPayload) {
-        String pending = PasswordSafe.getInstance().getPassword(offlineQueueAttributes(project));
-        if (pending == null || pending.isBlank()) return newPayload;
-
-        try {
-            JsonObject old = JsonParser.parseString(pending).getAsJsonObject();
-            for (Map.Entry<String, JsonElement> entry : old.entrySet()) {
-                String key = entry.getKey();
-                JsonElement oldVal = entry.getValue();
-                if (!newPayload.has(key)) {
-                    newPayload.add(key, oldVal);
-                    continue;
-                }
-                JsonElement newVal = newPayload.get(key);
-                boolean bothNumeric = oldVal.isJsonPrimitive() && newVal.isJsonPrimitive()
-                        && oldVal.getAsJsonPrimitive().isNumber() && newVal.getAsJsonPrimitive().isNumber();
-                if (bothNumeric && !"timestamp".equals(key)) {
-                    newPayload.addProperty(key, oldVal.getAsLong() + newVal.getAsLong());
-                }
-                // Non-numeric fields (identity hashes, sessionId, booleans,
-                // timestamp) keep the newest value — only counts are summed.
-            }
-        } catch (Exception e) {
-            // Corrupt/unreadable pending payload — drop it rather than block
-            // all future telemetry; the current snapshot is still sent.
-            LOG.warn("Discarding unreadable offline telemetry payload", e);
-        }
-        return newPayload;
+    /** Number of individually-queued, not-yet-acknowledged observations currently pending for this project. */
+    public int getPendingQueueSize(@NotNull Project project) {
+        return loadQueue(project).size();
     }
 }

@@ -75,6 +75,11 @@ public class WithdrawConsentAction extends AnAction {
         siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project).resetSessionState();
         // Discard anything already queued for delivery.
         BackendHttpService.getInstance(project).clearLocalQueue(project);
+        // Discard any cached wellbeing prediction/trend/SHAP data and reminder
+        // dedup marker so a different participant later using this project
+        // is never shown a prior participant's cached data or skipped reminders.
+        siatelemetryplugin.service.DeveloperWellbeingService.getInstance(project).clearCache();
+        siatelemetryplugin.service.OlbiReminderService.getInstance(project).resetReminderState();
         // Stop collection/sending and wipe stored identity.
         state.revokeConsent();
 

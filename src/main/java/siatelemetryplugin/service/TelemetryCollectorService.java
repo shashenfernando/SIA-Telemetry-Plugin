@@ -108,6 +108,17 @@ public final class TelemetryCollectorService {
     /** Timestamp (ms) the current session started. */
     private volatile long sessionStartTimestamp = System.currentTimeMillis();
 
+    /**
+     * Start (ms) of the CURRENT observation window, distinct from
+     * {@link #sessionStartTimestamp} (coding session) and from
+     * {@link #lastActivityTimestamp} (developer activity/idle timing).
+     * Reset on every {@link #snapshotAndReset()} call so each emitted
+     * snapshot carries the true elapsed wall-clock interval it covers —
+     * even if a tick was delayed or interrupted — rather than a fabricated
+     * fixed 60-second boundary.
+     */
+    private final AtomicLong observationWindowStart = new AtomicLong(System.currentTimeMillis());
+
     public TelemetryCollectorService(@NotNull Project project) {
         this.project = project;
     }
@@ -414,6 +425,10 @@ public final class TelemetryCollectorService {
         public final boolean isAfterHours, isWeekend;
         public final String sessionId;
         public final long timestamp;
+        /** Unique identifier for this individual observation, stable across retries/offline persistence. */
+        public final String snapshotId;
+        /** Actual wall-clock start/end (ms) of the interval this snapshot covers (never fabricated to a fixed 60s). */
+        public final long observationStart, observationEnd;
 
         private MetricsSnapshot(int addedLines, int deletedLines, int rapidDeletionCount, int manualLinesAdded,
                                  int aiGeneratedLines, int hesitationCount, int backspaceCount, int deleteKeyCount,
@@ -422,7 +437,8 @@ public final class TelemetryCollectorService {
                                  int aiComprehensionStruggleCount, int aiCodeRejectionCount,
                                  int aiPostInsertionErrorSpikes, int unattributedLinesAdded,
                                  boolean isAfterHours, boolean isWeekend,
-                                 String sessionId, long timestamp) {
+                                 String sessionId, long timestamp,
+                                 String snapshotId, long observationStart, long observationEnd) {
             this.addedLines = addedLines;
             this.deletedLines = deletedLines;
             this.rapidDeletionCount = rapidDeletionCount;
@@ -447,6 +463,9 @@ public final class TelemetryCollectorService {
             this.isWeekend = isWeekend;
             this.sessionId = sessionId;
             this.timestamp = timestamp;
+            this.snapshotId = snapshotId;
+            this.observationStart = observationStart;
+            this.observationEnd = observationEnd;
         }
     }
 
@@ -465,6 +484,10 @@ public final class TelemetryCollectorService {
     public synchronized MetricsSnapshot snapshotAndReset() {
         long secs = activeCodingSeconds.getAndSet(0);
         int activeMinutes = secs < 60 ? (secs > 0 ? 1 : 0) : (int) (secs / 60);
+
+        long now = System.currentTimeMillis();
+        long windowStart = observationWindowStart.getAndSet(now);
+        String snapshotId = UUID.randomUUID().toString();
 
         MetricsSnapshot snapshot = new MetricsSnapshot(
                 addedLines.getAndSet(0),
@@ -490,10 +513,17 @@ public final class TelemetryCollectorService {
                 isAfterHours(),
                 isWeekend(),
                 sessionId.get(),
-                System.currentTimeMillis()
+                now,
+                snapshotId,
+                windowStart,
+                now
         );
 
-        lastActivityTimestamp.set(System.currentTimeMillis());
+        // NOTE (bug fix): this method must NOT touch lastActivityTimestamp.
+        // Periodic telemetry collection is not developer activity — doing so
+        // previously reset the idle/session-boundary timer on every 60s tick,
+        // which could mask real idle gaps and prevent the 5-minute session
+        // boundary from ever being reached during otherwise-idle periods.
         return snapshot;
     }
 }

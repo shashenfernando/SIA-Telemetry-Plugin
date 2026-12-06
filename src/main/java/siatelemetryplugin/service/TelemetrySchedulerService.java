@@ -23,12 +23,17 @@ import java.util.concurrent.TimeUnit;
 @Service(Service.Level.PROJECT)
 public final class TelemetrySchedulerService implements Disposable {
 
+    /** Assessment-pending reminder check cadence: far less frequent than telemetry — a non-intrusive, infrequent check, not a repeated nag. */
+    private static final long OLBI_REMINDER_CHECK_INTERVAL_MINUTES = 30;
+
     private final Project project;
     private volatile ScheduledFuture<?> scheduledTask;
+    private volatile ScheduledFuture<?> olbiReminderTask;
 
     public TelemetrySchedulerService(@NotNull Project project) {
         this.project = project;
         startSyncScheduler();
+        startOlbiReminderScheduler();
     }
 
     public void startSyncScheduler() {
@@ -46,10 +51,27 @@ public final class TelemetrySchedulerService implements Disposable {
                 }, 60, 60, TimeUnit.SECONDS);
     }
 
+    private void startOlbiReminderScheduler() {
+        olbiReminderTask = AppExecutorUtil.getAppScheduledExecutorService()
+                .scheduleWithFixedDelay(() -> {
+                    try {
+                        if (!project.isDisposed()) {
+                            siatelemetryplugin.service.OlbiReminderService.getInstance(project).checkAndRemindAsync();
+                        }
+                    } catch (Exception ignored) {
+                        // Background execution — exceptions are swallowed for resilience
+                    }
+                }, OLBI_REMINDER_CHECK_INTERVAL_MINUTES, OLBI_REMINDER_CHECK_INTERVAL_MINUTES, TimeUnit.MINUTES);
+    }
+
     public void stopSyncScheduler() {
         ScheduledFuture<?> task = scheduledTask;
         if (task != null && !task.isCancelled()) {
             task.cancel(false); // false = don't interrupt running dispatch
+        }
+        ScheduledFuture<?> reminderTask = olbiReminderTask;
+        if (reminderTask != null && !reminderTask.isCancelled()) {
+            reminderTask.cancel(false);
         }
     }
 
