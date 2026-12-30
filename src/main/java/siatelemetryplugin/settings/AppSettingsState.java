@@ -138,8 +138,14 @@ public class AppSettingsState implements PersistentStateComponent<AppSettingsSta
      */
     @Nullable
     public String getBackendUrl() {
-        String resolved = ConfigResolver.resolve(BACKEND_URL_ENV_VAR, BACKEND_URL_PROPERTY_KEY);
-        return validateHttpsUrl(resolved);
+        String resolved = ConfigResolver.resolve(
+                BACKEND_URL_ENV_VAR,
+                BACKEND_URL_PROPERTY_KEY
+        );
+
+        return ConfigResolver.isAllowedBackendUrl(resolved)
+                ? resolved.trim()
+                : null;
     }
 
     /**

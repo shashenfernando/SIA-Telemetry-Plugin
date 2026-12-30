@@ -275,6 +275,72 @@ public class BackendHttpServiceTest extends BasePlatformTestCase {
         assertEquals("MALFORMED", invokeParseAckOutcome("{\"code\":\"999\",\"object\":{\"status\":\"success\"}}", "obs-1").toString());
     }
 
+    public void testRetryPreservesOriginalObservationTimestamps() throws Exception {
+        long originalStart = 1_700_000_000_000L;
+        long originalEnd = originalStart + 60_000L;
+        JsonObject payload = new JsonObject();
+        payload.addProperty("snapshotId", "retry-1");
+        payload.addProperty("observationStart", java.time.Instant.ofEpochMilli(originalStart).toString());
+        payload.addProperty("observationEnd", java.time.Instant.ofEpochMilli(originalEnd).toString());
+        invokeEnqueueSnapshot(payload);
+
+        // Simulate a failed delivery attempt being retried: the entry is
+        // rotated to the back of the queue, but its JSON content (including
+        // the original observation timestamps) must be byte-for-byte
+        // unchanged — a retry must never regenerate or shift timestamps.
+        invokeRotateToBack("retry-1");
+
+        JsonArray queue = invokeLoadQueue();
+        assertEquals(1, queue.size());
+        JsonObject requeued = queue.get(0).getAsJsonObject();
+        assertEquals("Retried snapshot must keep its original observationStart",
+                java.time.Instant.ofEpochMilli(originalStart).toString(), requeued.get("observationStart").getAsString());
+        assertEquals("Retried snapshot must keep its original observationEnd",
+                java.time.Instant.ofEpochMilli(originalEnd).toString(), requeued.get("observationEnd").getAsString());
+        assertEquals("retry-1", requeued.get("snapshotId").getAsString());
+    }
+
+    // ── Shutdown handling & consent withdrawal ────────────────────────────────
+
+    public void testFlushQueuedSnapshotsDoesNotCaptureANewPartialWindowSnapshot() throws Exception {
+        collector.incrementAddedLines(3); // activity in the still-in-progress window
+
+        service.flushQueuedSnapshots(getProject());
+
+        // The live, in-progress window's counters must be left completely
+        // untouched (not captured/reset) — flushing on shutdown must only
+        // deliver already-completed, exactly-60s observations, never
+        // fabricate a short one from whatever is currently accumulating.
+        assertEquals("Shutdown flush must not reset in-progress counters",
+                3, collector.getAddedLines());
+    }
+
+    public void testFlushQueuedSnapshotsIsNoOpAfterConsentWithdrawn() throws Exception {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("snapshotId", "s1");
+        invokeEnqueueSnapshot(payload);
+
+        session.revokeConsent();
+        service.flushQueuedSnapshots(getProject());
+
+        // Queue must be left exactly as-is (no attempt to transmit after
+        // consent withdrawal) — same guarantee as sendTelemetryPayload.
+        JsonArray queue = invokeLoadQueue();
+        assertEquals(1, queue.size());
+        assertEquals("s1", queue.get(0).getAsJsonObject().get("snapshotId").getAsString());
+    }
+
+    public void testSendTelemetryPayloadIsNoOpAfterConsentWithdrawn() throws Exception {
+        session.revokeConsent();
+
+        service.sendTelemetryPayload(getProject());
+
+        // Nothing should have been queued: consent withdrawal must block the
+        // snapshot+enqueue+flush pipeline entirely.
+        JsonArray queue = invokeLoadQueue();
+        assertTrue("No telemetry may be queued/sent once consent is withdrawn", queue.isEmpty());
+    }
+
     // ── Reflection helpers (production methods/constants are intentionally private) ──
 
     private Object invokeParseAckOutcome(String body, String snapshotId) throws Exception {

@@ -41,12 +41,16 @@ public class AppShutdownListener implements AppLifecycleListener {
                 continue;
             }
 
-            // Flush remaining buffer asynchronously, but block IDE exit for max 8 seconds
+            // Flush remaining buffer asynchronously, but block IDE exit for max 8 seconds.
+            // Deliberately flushes only ALREADY-QUEUED (complete, exactly-60s) observations
+            // here — it must NOT capture a new snapshot of the still-in-progress window,
+            // since that window has not yet reached its planned 60s boundary and would
+            // therefore produce an invalid (too-short) observation duration.
             AppExecutorUtil.getAppExecutorService().execute(() -> {
                 try {
                     BackendHttpService httpService = project.getService(BackendHttpService.class);
                     if (httpService != null) {
-                        httpService.sendTelemetryPayload(project);
+                        httpService.flushQueuedSnapshots(project);
                     }
                 } catch (Exception ignored) {
                     // Best-effort flush on shutdown

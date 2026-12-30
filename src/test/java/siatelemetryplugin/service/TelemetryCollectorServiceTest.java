@@ -215,6 +215,89 @@ public class TelemetryCollectorServiceTest extends BasePlatformTestCase {
                 sessionIdBefore, collector.getSessionId());
     }
 
+    /**
+     * ML V6 contract: every observation must have EXACTLY 60 seconds
+     * duration, regardless of the real wall-clock gap between consecutive
+     * {@link TelemetryCollectorService#snapshotAndReset()} calls (which, in
+     * this test, is effectively instantaneous — simulating a scheduler tick
+     * that fired very late or very early due to jitter).
+     */
+    public void testObservationWindowIsAlwaysExactly60Seconds() {
+        collector.snapshotAndReset(); // discard any partially-aligned first window from setUp()
+        TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
+
+        assertEquals("Every observation must cover exactly 60 seconds",
+                60_000L, snapshot.observationEnd - snapshot.observationStart);
+    }
+
+    /** ML V6 contract: observationStart/observationEnd must use whole-second precision. */
+    public void testObservationTimestampsHaveWholeSecondPrecision() {
+        TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
+
+        assertEquals("observationStart must be whole-second precision",
+                0L, snapshot.observationStart % 1000L);
+        assertEquals("observationEnd must be whole-second precision",
+                0L, snapshot.observationEnd % 1000L);
+    }
+
+    /**
+     * ML V6 contract: observationEnd must align with an exact UTC 5-minute
+     * checkpoint. Since each window advances by exactly 60s from a
+     * checkpoint-aligned start, every 5th consecutive window's end must
+     * land exactly on a 5-minute (300s) UTC boundary.
+     */
+    public void testFifthConsecutiveObservationEndAlignsWithFiveMinuteCheckpoint() {
+        TelemetryCollectorService.MetricsSnapshot snapshot = null;
+        for (int i = 0; i < 5; i++) {
+            snapshot = collector.snapshotAndReset();
+        }
+        assertEquals("The 5th consecutive 60s window must end exactly on a UTC 5-minute checkpoint",
+                0L, (snapshot.observationEnd / 1000L) % 300L);
+    }
+
+    /**
+     * ML V6 contract: observations must never overlap. Each window's start
+     * must equal the previous window's end (already covered by
+     * {@link #testEachSnapshotHasAUniqueStableSnapshotIdAndValidObservationWindow})
+     * and, transitively across many consecutive windows, must never regress
+     * or repeat a boundary.
+     */
+    public void testConsecutiveObservationWindowsNeverOverlap() {
+        long previousEnd = collector.snapshotAndReset().observationEnd;
+        for (int i = 0; i < 10; i++) {
+            TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
+            assertEquals("Each window must start exactly where the previous one ended (no gap, no overlap)",
+                    previousEnd, snapshot.observationStart);
+            assertTrue("Window end must strictly advance", snapshot.observationEnd > snapshot.observationStart);
+            previousEnd = snapshot.observationEnd;
+        }
+    }
+
+    /** ML V6 contract: activeMinutes must be within [0, 1] for a single 60s observation. */
+    public void testActiveMinutesIsClampedToZeroOrOne() throws Exception {
+        collector.snapshotAndReset(); // clean baseline
+
+        Field field = TelemetryCollectorService.class.getDeclaredField("activeCodingSeconds");
+        field.setAccessible(true);
+        AtomicLong activeCodingSeconds = (AtomicLong) field.get(collector);
+        activeCodingSeconds.set(500); // simulate drift/jitter accumulating far beyond 60s
+
+        TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
+        assertEquals("activeMinutes must never exceed 1 regardless of accumulated seconds",
+                1, snapshot.activeMinutes);
+    }
+
+    /** ML V6 contract: debugMinutes must be within [0, 1] for a single 60s observation. */
+    public void testDebugMinutesIsClampedToZeroOrOne() {
+        collector.addDebugMinutes(1);
+        collector.addDebugMinutes(1);
+        collector.addDebugMinutes(1); // simulate multiple additions within one window
+
+        TelemetryCollectorService.MetricsSnapshot snapshot = collector.snapshotAndReset();
+        assertEquals("debugMinutes must never exceed 1 within a single 60s observation",
+                1, snapshot.debugMinutes);
+    }
+
     public void testMetricsFromSeparateSessionsAreNotMixed() throws Exception {
         collector.incrementAddedLines(10);
         String firstSession = collector.getSessionId();

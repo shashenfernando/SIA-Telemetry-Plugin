@@ -27,7 +27,9 @@ public final class ApiUrlResolver {
      */
     @Nullable
     public static URI resolve(@Nullable String baseUrl, @NotNull String path) {
-        if (baseUrl == null || !baseUrl.toLowerCase().startsWith("https://")) return null;
+        if (!siatelemetryplugin.config.ConfigResolver.isAllowedBackendUrl(baseUrl)) {
+            return null;
+        }
         String trimmedBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         String normalizedPath = path.startsWith("/") ? path : "/" + path;
         try {

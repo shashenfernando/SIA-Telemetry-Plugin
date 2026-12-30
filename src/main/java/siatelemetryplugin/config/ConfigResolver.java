@@ -5,6 +5,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.util.Properties;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -140,6 +141,38 @@ public final class ConfigResolver {
         return merged;
     }
 
+    public static boolean isAllowedBackendUrl(@Nullable String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+
+        try {
+            URI uri = new URI(value.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+
+            if (host == null || uri.getUserInfo() != null) {
+                return false;
+            }
+
+            if ("https".equalsIgnoreCase(scheme)) {
+                return true;
+            }
+
+            if (!"http".equalsIgnoreCase(scheme) || !isLocalEnvironment()) {
+                return false;
+            }
+
+            return host.equalsIgnoreCase("localhost")
+                    || host.equals("127.0.0.1")
+                    || host.equals("::1")
+                    || host.equals("[::1]");
+
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /**
      * Returns {@code true} only when the plugin has been explicitly told it
      * is running in the {@code local} developer environment, via the
@@ -151,7 +184,7 @@ public final class ConfigResolver {
      * {@code dev} (CI/non-local) and {@code production} both safely default
      * to {@code false} and fall through to {@code application.properties}.
      */
-    private static boolean isLocalEnvironment() {
+    public static boolean isLocalEnvironment() {
         String fromProperty = System.getProperty(ENV_SYSTEM_PROPERTY);
         if (fromProperty != null) return LOCAL_ENV_VALUE.equalsIgnoreCase(fromProperty.trim());
         String fromEnv = System.getenv(ENV_ENVIRONMENT_VARIABLE);

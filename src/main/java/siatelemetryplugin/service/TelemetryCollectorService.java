@@ -109,15 +109,46 @@ public final class TelemetryCollectorService {
     private volatile long sessionStartTimestamp = System.currentTimeMillis();
 
     /**
-     * Start (ms) of the CURRENT observation window, distinct from
-     * {@link #sessionStartTimestamp} (coding session) and from
-     * {@link #lastActivityTimestamp} (developer activity/idle timing).
-     * Reset on every {@link #snapshotAndReset()} call so each emitted
-     * snapshot carries the true elapsed wall-clock interval it covers —
-     * even if a tick was delayed or interrupted — rather than a fabricated
-     * fixed 60-second boundary.
+     * Exact duration (ms) every observation window must cover, per the
+     * verified ML V6 API contract: each observation must be *exactly* 60
+     * seconds, never a drifted/approximate interval.
      */
-    private final AtomicLong observationWindowStart = new AtomicLong(System.currentTimeMillis());
+    static final long OBSERVATION_WINDOW_MS = 60_000L;
+
+    /** ML V6 prediction checkpoints occur on exact UTC 5-minute boundaries. */
+    static final long CHECKPOINT_INTERVAL_MS = 5 * 60_000L;
+
+    /**
+     * Floors an epoch-millis instant down to whole-second precision and then
+     * down again to the most recent UTC 5-minute checkpoint boundary. Used
+     * only to pick the start of the very FIRST observation window for a
+     * project so that every 5th subsequent window (each advancing by exactly
+     * {@link #OBSERVATION_WINDOW_MS}) lands its {@code observationEnd}
+     * exactly on a checkpoint — e.g. 00:00, 00:05, 00:10 UTC, never 00:03 or
+     * 00:03:17.482. The project may start up mid-cycle; any activity that
+     * occurred between this floored boundary and the real start time is
+     * still correctly attributed to the first window (which, as a result,
+     * may describe a few extra seconds that pre-date service construction —
+     * a one-time, harmless approximation solely for session startup).
+     */
+    static long alignToCheckpoint(long epochMs) {
+        long epochSec = epochMs / 1000L;
+        long alignedSec = (epochSec / (CHECKPOINT_INTERVAL_MS / 1000L)) * (CHECKPOINT_INTERVAL_MS / 1000L);
+        return alignedSec * 1000L;
+    }
+
+    /**
+     * Planned start (ms, whole-second, checkpoint-aligned) of the CURRENT
+     * observation window, distinct from {@link #sessionStartTimestamp}
+     * (coding session) and from {@link #lastActivityTimestamp} (developer
+     * activity/idle timing). Advanced by exactly {@link #OBSERVATION_WINDOW_MS}
+     * on every {@link #snapshotAndReset()} call — NEVER by the actual wall-clock
+     * time the tick happened to fire at — so every emitted observation has
+     * precisely 60 seconds duration, is contiguous with (never overlaps)
+     * the previous one, and remains aligned to 5-minute UTC checkpoints
+     * regardless of scheduler jitter, GC pauses, or a delayed/late tick.
+     */
+    private final AtomicLong observationWindowStart = new AtomicLong(alignToCheckpoint(System.currentTimeMillis()));
 
     public TelemetryCollectorService(@NotNull Project project) {
         this.project = project;
@@ -400,6 +431,19 @@ public final class TelemetryCollectorService {
     public int getAiCodeRejectionCount()         { return aiCodeRejectionCount.get(); }
     public int getAiPostInsertionErrorSpikes()   { return aiPostInsertionErrorSpikes.get(); }
 
+    /**
+     * Epoch millis at which the CURRENT (not-yet-captured) observation
+     * window will end, i.e. the exact instant {@link #snapshotAndReset()}
+     * should next be invoked. Never mutates state — used by
+     * {@link TelemetrySchedulerService} to schedule the next dispatch tick
+     * to fire precisely on the planned window boundary (whole-second,
+     * checkpoint-aligned) instead of an arbitrary fixed-delay offset that
+     * drifts over time.
+     */
+    public long peekCurrentWindowEnd() {
+        return observationWindowStart.get() + OBSERVATION_WINDOW_MS;
+    }
+
     public int getActiveCodingMinutes() {
         long secs = activeCodingSeconds.get();
         return secs < 60 ? (secs > 0 ? 1 : 0) : (int) (secs / 60);
@@ -483,11 +527,30 @@ public final class TelemetryCollectorService {
      */
     public synchronized MetricsSnapshot snapshotAndReset() {
         long secs = activeCodingSeconds.getAndSet(0);
-        int activeMinutes = secs < 60 ? (secs > 0 ? 1 : 0) : (int) (secs / 60);
+        // Within an exact 60-second observation window, "active minutes" can
+        // only ever be 0 (no activity) or 1 (any activity) — never 2+. This
+        // is enforced by construction (not merely by clamping), since the
+        // window duration below is always exactly OBSERVATION_WINDOW_MS,
+        // satisfying the ML V6 contract that activeMinutes/debugMinutes must
+        // be within [0, 1].
+        int activeMinutes = secs > 0 ? 1 : 0;
 
-        long now = System.currentTimeMillis();
-        long windowStart = observationWindowStart.getAndSet(now);
+        // Advance the planned window by EXACTLY 60 seconds, regardless of
+        // the real wall-clock time this tick actually fired at. This is
+        // what guarantees every observation has precisely 60s duration, is
+        // whole-second/checkpoint aligned, and is perfectly contiguous with
+        // (never overlapping or gapped from) the previous one — even if the
+        // scheduler tick itself was delayed by jitter, a GC pause, or a slow
+        // prior dispatch.
+        long windowStart = observationWindowStart.getAndAdd(OBSERVATION_WINDOW_MS);
+        long windowEnd = windowStart + OBSERVATION_WINDOW_MS;
         String snapshotId = UUID.randomUUID().toString();
+
+        // debugMinutes is also constrained to [0, 1] per observation window:
+        // multiple addDebugMinutes() calls within the same 60s window must
+        // never sum past the single-minute ceiling the ML V6 contract allows.
+        int debugMinutesRaw = debugMinutes.getAndSet(0);
+        int debugMinutesClamped = Math.min(1, Math.max(0, debugMinutesRaw));
 
         MetricsSnapshot snapshot = new MetricsSnapshot(
                 addedLines.getAndSet(0),
@@ -504,7 +567,7 @@ public final class TelemetryCollectorService {
                 pastedCharCount.getAndSet(0),
                 fileSwitchCount.getAndSet(0),
                 errorCount.get(), // gauge — not reset
-                debugMinutes.getAndSet(0),
+                debugMinutesClamped,
                 activeMinutes,
                 aiComprehensionStruggleCount.getAndSet(0),
                 aiCodeRejectionCount.getAndSet(0),
@@ -513,10 +576,10 @@ public final class TelemetryCollectorService {
                 isAfterHours(),
                 isWeekend(),
                 sessionId.get(),
-                now,
+                windowEnd,
                 snapshotId,
                 windowStart,
-                now
+                windowEnd
         );
 
         // NOTE (bug fix): this method must NOT touch lastActivityTimestamp.

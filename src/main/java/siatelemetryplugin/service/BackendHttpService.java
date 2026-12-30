@@ -22,6 +22,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Enterprise-hardened HTTP dispatcher for telemetry batches.
@@ -68,7 +70,17 @@ public final class BackendHttpService {
 
     /** Verified SIA-Core telemetry ingestion endpoint path (relative to the configured backend base URL). */
     static final String TELEMETRY_PATH = "/api/v1/sia/telemetry";
+    /** Developer registration endpoint. */
+    private static final String REGISTRATION_PATH = "/api/v1/developer/register";
+    /** Prevents duplicate registration requests for the same project service. */
+    private static final AtomicBoolean registrationInProgress = new AtomicBoolean(false);
 
+    private static final AtomicInteger registrationFailureCount = new AtomicInteger(0);
+
+    private static final AtomicLong nextRegistrationAttemptAt = new AtomicLong(0L);
+
+    private static final long REGISTRATION_BASE_BACKOFF_MS = 30_000L;
+    private static final long REGISTRATION_MAX_BACKOFF_MS = 900_000L;
     /** Upper bound on queued (undelivered) snapshots retained per project; oldest are dropped past this to bound local storage/privacy exposure. */
     private static final int MAX_QUEUE_SIZE = 500;
     /** Upper bound on snapshots flushed to the network per scheduler tick, so one tick cannot block indefinitely behind a large backlog. */
@@ -113,6 +125,207 @@ public final class BackendHttpService {
         return httpClient;
     }
 
+
+    public void ensureRegistered(@NotNull Project project) {
+
+        TelemetrySessionState session = TelemetrySessionState.getInstance(project);
+
+        if (project.isDisposed() || !session.isConsentGiven()) {
+            return;
+        }
+
+        AppSettingsState settings = AppSettingsState.getInstance();
+
+        String existingToken = settings.getDeveloperToken();
+        String existingJwt = sanitizeToken(settings.getJwtToken());
+
+        if (existingToken != null && !existingToken.isBlank()
+                && existingJwt != null) {
+            return;
+        }
+
+        if (!EmailHasher.isConfigured()) {
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        if (now < nextRegistrationAttemptAt.get()) {
+            return;
+        }
+
+        String gitHash = EmailHasher.hashEmail(session.getGitEmail());
+        String jiraHash = EmailHasher.hashEmail(session.getJiraEmail());
+
+        if (gitHash == null || jiraHash == null) {
+            LOG.warn("Developer registration skipped: required email hashes are unavailable.");
+            return;
+        }
+
+        URI requestUri = ApiUrlResolver.resolve(
+                settings.getBackendUrl(),
+                REGISTRATION_PATH
+        );
+
+        if (requestUri == null) {
+            LOG.warn("Developer registration skipped: invalid or non-HTTPS backend URL.");
+            return;
+        }
+
+        if (!registrationInProgress.compareAndSet(false, true)) {
+            return;
+        }
+
+        // Recheck after acquiring the shared registration lock.
+        if (System.currentTimeMillis() < nextRegistrationAttemptAt.get()) {
+            registrationInProgress.set(false);
+            return;
+        }
+
+        JsonObject requestBody = new JsonObject();
+        requestBody.addProperty("gitEmailHash", gitHash);
+        requestBody.addProperty("jiraEmailHash", jiraHash);
+
+        com.intellij.util.concurrency.AppExecutorUtil
+                .getAppExecutorService()
+                .execute(() -> {
+                    try {
+                        HttpRequest request = HttpRequest.newBuilder()
+                                .uri(requestUri)
+                                .timeout(Duration.ofSeconds(15))
+                                .header("Content-Type", "application/json")
+                                .header("Accept", "application/json")
+                                .POST(HttpRequest.BodyPublishers.ofString(requestBody.toString()))
+                                .build();
+
+                        HttpResponse<String> response = httpClient.send(
+                                request,
+                                HttpResponse.BodyHandlers.ofString()
+                        );
+
+                        int status = response.statusCode();
+
+                        if (status < 200 || status >= 300) {
+                            int failures = registrationFailureCount.incrementAndGet();
+
+                            long backoff = Math.min(
+                                    REGISTRATION_BASE_BACKOFF_MS * (1L << Math.min(failures - 1, 5)),
+                                    REGISTRATION_MAX_BACKOFF_MS
+                            );
+
+                            if (status == 429) {
+                                String retryAfter = response.headers()
+                                        .firstValue("Retry-After")
+                                        .orElse(null);
+
+                                if (retryAfter != null) {
+                                    try {
+                                        long retrySeconds = Long.parseLong(retryAfter.trim());
+                                        if (retrySeconds > 0) {
+                                            backoff = Math.max(backoff, retrySeconds * 1000L);
+                                        }
+                                    } catch (NumberFormatException ignored) {
+                                        // HTTP-date format is handled by the fallback backoff.
+                                    }
+                                }
+                            }
+
+                            nextRegistrationAttemptAt.set(
+                                    System.currentTimeMillis() + backoff
+                            );
+
+                            LOG.warn("Developer registration failed with HTTP "
+                                    + status + ". Retry scheduled after "
+                                    + (backoff / 1000) + " seconds.");
+
+                            return;
+                        }
+
+                        JsonObject object = ApiEnvelope.parseSuccessObject(response.body());
+
+                        String registrationStatus = object == null
+                                ? null
+                                : ApiEnvelope.getString(object, "status");
+
+                        String registrationMessage = object == null
+                                ? null
+                                : ApiEnvelope.getString(object, "message");
+
+                        String safeRegistrationMessage = registrationMessage == null
+                                ? "No message returned"
+                                : registrationMessage
+                                .replaceAll("(?i)\\b[a-f0-9]{64}\\b", "[REDACTED]")
+                                .replaceAll(
+                                        "\\b[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\b",
+                                        "[REDACTED]"
+                                );
+
+                        LOG.info("Registration response diagnostic: "
+                                + "httpStatus=" + status
+                                + ", envelopeParsed=" + (object != null)
+                                + ", registrationStatus=" + registrationStatus
+                                + ", registrationMessage=" + safeRegistrationMessage
+                                + ", responseLength=" + response.body().length());
+
+                        if (object == null || !"success".equals(registrationStatus)) {
+                            throw new IllegalStateException(
+                                    "Developer registration returned an unsuccessful or invalid response."
+                            );
+                        }
+
+                        String developerToken = ApiEnvelope.getString(object, "developerToken");
+
+                        if (developerToken == null || !developerToken.matches("^[a-f0-9]{64}$")) {
+                            throw new IllegalStateException("Developer registration returned an invalid developer token.");
+                        }
+
+                        String jwtToken = ApiEnvelope.getString(object, "jwtToken");
+
+                        if (jwtToken == null || !jwtToken.matches("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$")) {
+                            throw new IllegalStateException("Developer registration returned an invalid JWT.");
+                        }
+
+                        if (project.isDisposed() || !session.isConsentGiven()) {
+                            return;
+                        }
+
+                        String currentToken = settings.getDeveloperToken();
+
+                        if (currentToken != null && !currentToken.isBlank() && !currentToken.equals(developerToken)) {
+                            throw new IllegalStateException("Registered developer identity does not match the stored identity.");
+                        }
+
+                        if (currentToken == null || currentToken.isBlank()) {
+                            settings.setDeveloperToken(developerToken);
+                        }
+
+                        settings.setJwtToken(jwtToken);
+
+                        LOG.info("Developer registration and authentication completed successfully.");
+
+                        registrationFailureCount.set(0);
+                        nextRegistrationAttemptAt.set(0L);
+
+                    } catch (Exception e) {
+                        int failures = registrationFailureCount.incrementAndGet();
+
+                        long backoff = Math.min(
+                                REGISTRATION_BASE_BACKOFF_MS * (1L << Math.min(failures - 1, 5)),
+                                REGISTRATION_MAX_BACKOFF_MS
+                        );
+
+                        nextRegistrationAttemptAt.set(
+                                System.currentTimeMillis() + backoff
+                        );
+
+                        LOG.warn("Developer registration request failed. Exception: " + e.getClass().getSimpleName() + ". Reason: " + e.getMessage() + ". Retry scheduled after " + (backoff / 1000) + " seconds.");
+
+                    } finally {
+                        registrationInProgress.set(false);
+                    }
+                });
+    }
+
+
     /** Sanitized bearer token (see {@link #sanitizeToken}), reused by other API clients. */
     @Nullable
     static String sanitizedJwt(@NotNull AppSettingsState settings) {
@@ -143,6 +356,12 @@ public final class BackendHttpService {
 
         AppSettingsState settings = AppSettingsState.getInstance();
 
+        String developerToken = settings.getDeveloperToken();
+        if (developerToken == null || developerToken.isBlank()) {
+            ensureRegistered(project);
+            return; // Do not reset or lose telemetry before registration succeeds.
+        }
+
         // Snapshot-and-reset: captures the current totals/timestamps/ID
         // atomically and immediately zeroes the live counters so new
         // activity accumulates independently of this observation.
@@ -155,6 +374,28 @@ public final class BackendHttpService {
         // exact observation survives, untouched, for a later attempt.
         enqueueSnapshot(project, payload);
 
+        flushQueue(project, settings);
+    }
+
+    /**
+     * Flushes whatever is already in the durable offline queue WITHOUT
+     * capturing a new observation snapshot. Used exclusively by
+     * {@code AppShutdownListener} on IDE exit: capturing a new snapshot at
+     * an arbitrary shutdown instant would necessarily produce an
+     * observation shorter than the required exact 60-second duration (the
+     * in-progress window has not yet reached its planned boundary), which
+     * would violate the ML V6 contract. Any still-in-progress window's
+     * partial counters are intentionally left live (not snapshotted) so
+     * they simply continue accumulating into the next full window after
+     * the IDE restarts, rather than ever emitting an invalid-duration
+     * observation. Already-completed, queued observations are unaffected
+     * and are still flushed best-effort within the shutdown grace period.
+     */
+    public void flushQueuedSnapshots(@NotNull Project project) {
+        TelemetrySessionState session = TelemetrySessionState.getInstance(project);
+        if (!session.isConsentGiven()) return;
+
+        AppSettingsState settings = AppSettingsState.getInstance();
         flushQueue(project, settings);
     }
 
@@ -173,6 +414,12 @@ public final class BackendHttpService {
         }
 
         String jwtToken = sanitizeToken(settings.getJwtToken());
+
+        if (jwtToken == null) {
+            sendInProgress.set(false);
+            ensureRegistered(project);
+            return;
+        }
         com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService().execute(() -> {
             try {
                 int delivered = 0;
@@ -253,13 +500,12 @@ public final class BackendHttpService {
                         }
                         if (outcome == AckOutcome.MALFORMED) break;
                     } else if (response.statusCode() == 401 || response.statusCode() == 403) {
-                        // Auth failure applies to the whole batch (same JWT
-                        // for every request this tick): stop immediately
-                        // rather than re-trying every queued item against a
-                        // token that will reject all of them identically.
-                        // Nothing is discarded; the entire queue remains and
-                        // will be retried once credentials are valid again.
-                        LOG.warn("Telemetry delivery rejected (HTTP " + response.statusCode() + "); will retry later without discarding data");
+                        LOG.warn("Telemetry authentication rejected (HTTP " + response.statusCode() + "); queued data retained. Re-authentication required.");
+                        if (response.statusCode() == 401) {
+                            settings.setJwtToken(null);
+                            ensureRegistered(project);
+                        }
+
                         break;
                     } else if (response.statusCode() == 400 || response.statusCode() == 422) {
                         // Validation failure specific to THIS snapshot only.
@@ -404,7 +650,8 @@ public final class BackendHttpService {
         // persist it on the backend; one-way HMAC-SHA256 digests only).
         // Smartwatch email was removed: the approved study proposal does not
         // establish a need for smartwatch integration.
-        payload.addProperty("developerToken",    EmailHasher.hashEmail(settings.getDeveloperToken()));
+        // payload.addProperty("developerToken",    EmailHasher.hashEmail(settings.getDeveloperToken()));
+        payload.addProperty("developerToken", settings.getDeveloperToken());
         payload.addProperty("gitEmail",          EmailHasher.hashEmail(session.getGitEmail()));
         payload.addProperty("jiraEmail",         EmailHasher.hashEmail(session.getJiraEmail()));
 

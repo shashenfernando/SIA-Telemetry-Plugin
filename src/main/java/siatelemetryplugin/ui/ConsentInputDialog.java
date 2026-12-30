@@ -8,6 +8,8 @@ import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.util.ui.FormBuilder;
 import org.jetbrains.annotations.Nullable;
+import siatelemetryplugin.service.BackendHttpService;
+import siatelemetryplugin.settings.AppSettingsState;
 import siatelemetryplugin.state.TelemetrySessionState;
 import siatelemetryplugin.util.EmailValidator;
 
@@ -66,7 +68,7 @@ public class ConsentInputDialog extends DialogWrapper {
     @Override
     protected void doOKAction() {
         String jiraEmail = jiraEmailField.getText().trim();
-        String autoGitEmail = GitEmailFetcher.getAutoGitEmail();
+        String autoGitEmail = GitEmailFetcher.getAutoGitEmail(project);
 
         if (!consentCheckBox.isSelected()) {
             Messages.showWarningDialog("You must check the consent box to participate in telemetry collection.", "Consent Required");
@@ -83,8 +85,28 @@ public class ConsentInputDialog extends DialogWrapper {
             return;
         }
 
+        if (autoGitEmail == null) {
+            Messages.showErrorDialog(
+                    "Git email could not be detected. Please configure user.email in your Git repository.",
+                    "Git Email Missing"
+            );
+            return;
+        }
+
         if (project != null) {
-            TelemetrySessionState.getInstance(project).setSessionData(autoGitEmail, jiraEmail, true);
+            TelemetrySessionState session = TelemetrySessionState.getInstance(project);
+
+            boolean identityChanged =
+                    !autoGitEmail.equalsIgnoreCase(session.getGitEmail())
+                            || !jiraEmail.equalsIgnoreCase(session.getJiraEmail());
+
+            if (identityChanged) {
+                AppSettingsState.getInstance().setDeveloperToken(null);
+            }
+
+            session.setSessionData(autoGitEmail, jiraEmail, true);
+
+            BackendHttpService.getInstance(project).ensureRegistered(project);
         }
 
         super.doOKAction();
