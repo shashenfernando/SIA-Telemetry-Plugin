@@ -16,7 +16,11 @@ import siatelemetryplugin.service.TelemetrySchedulerService;
 import siatelemetryplugin.state.TelemetrySessionState;
 import siatelemetryplugin.ui.ConsentInputDialog;
 
+import com.intellij.openapi.diagnostic.Logger;
+
 public class PluginStartupActivity implements ProjectActivity {
+
+    private static final Logger LOG = Logger.getInstance(PluginStartupActivity.class);
 
     @Nullable
     @Override
@@ -56,39 +60,39 @@ public class PluginStartupActivity implements ProjectActivity {
 
     private void startTelemetry(@NotNull Project project) {
         AppExecutorUtil.getAppExecutorService().execute(() -> {
-            // Initialize services
-            project.getService(TelemetrySchedulerService.class);
+            try {
+                TelemetrySessionState state = TelemetrySessionState.getInstance(project);
 
-            // Register global document change listener for line churn tracking
-            DocumentChangeListener documentListener = new DocumentChangeListener();
-            EditorFactory.getInstance().getEventMulticaster().addDocumentListener(
-                    documentListener,
-                    project
-            );
+                LOG.info("SIA startup: telemetry initialization started. " + "Consent given=" + state.isConsentGiven() + ", collection active=" + state.isCollectionActive());
 
-            // Register the AI-insertion active-inspection tracker (struggle /
-            // error-spike detection) as both a caret and document listener on
-            // the global multicaster. It internally filters events to this
-            // project. Eagerly fetching the service instance here (rather than
-            // lazily on first AI acceptance) ensures the listener is attached
-            // from plugin startup, not only after the first AI suggestion.
-            siatelemetryplugin.listener.AiInsertionTrackingService tracker =
-                    siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project);
-            EditorFactory.getInstance().getEventMulticaster().addCaretListener(tracker, project);
-            EditorFactory.getInstance().getEventMulticaster().addDocumentListener(tracker, project);
+                project.getService(TelemetrySchedulerService.class);
+                LOG.info("SIA startup: TelemetrySchedulerService initialized.");
 
-            // Register per-editor listeners for mouse activity (idle detection)
-            EditorMouseActivityListener mouseListener = new EditorMouseActivityListener(project);
-            EditorFactory.getInstance().addEditorFactoryListener(
-                    new EditorLifecycleListener(mouseListener, project),
-                    project
-            );
+                DocumentChangeListener documentListener = new DocumentChangeListener();
+                EditorFactory.getInstance().getEventMulticaster().addDocumentListener(documentListener, project);
+                LOG.info("SIA startup: DocumentChangeListener registered.");
 
-            // Register per-editor key listener for accurate Backspace/Delete tracking
-            EditorFactory.getInstance().addEditorFactoryListener(
-                    new EditorKeyListener(project),
-                    project
-            );
+                siatelemetryplugin.listener.AiInsertionTrackingService tracker = siatelemetryplugin.listener.AiInsertionTrackingService.getInstance(project);
+
+                EditorFactory.getInstance().getEventMulticaster().addCaretListener(tracker, project);
+                LOG.info("SIA startup: AI tracker CaretListener registered.");
+
+                EditorFactory.getInstance().getEventMulticaster().addDocumentListener(tracker, project);
+                LOG.info("SIA startup: AI tracker DocumentListener registered.");
+
+                EditorMouseActivityListener mouseListener = new EditorMouseActivityListener(project);
+
+                EditorFactory.getInstance().addEditorFactoryListener(new EditorLifecycleListener(mouseListener, project), project);
+                LOG.info("SIA startup: EditorMouseActivityListener registered.");
+
+                EditorFactory.getInstance().addEditorFactoryListener(new EditorKeyListener(project), project);
+                LOG.info("SIA startup: EditorKeyListener registered.");
+
+                LOG.info("SIA startup: all telemetry listeners registered.");
+
+            } catch (Exception e) {
+                LOG.error("SIA startup: telemetry listener initialization failed.", e);
+            }
         });
     }
 }

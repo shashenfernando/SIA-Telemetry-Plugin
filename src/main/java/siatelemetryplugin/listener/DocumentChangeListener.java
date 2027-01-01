@@ -1,5 +1,6 @@
 package siatelemetryplugin.listener;
 
+import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.EditorFactory;
 import com.intellij.openapi.editor.event.DocumentEvent;
@@ -21,18 +22,33 @@ import siatelemetryplugin.state.TelemetrySessionState;
  */
 public class DocumentChangeListener implements DocumentListener {
 
-    private final java.util.concurrent.ConcurrentHashMap<com.intellij.openapi.editor.Document, Long> lastEditTimeMap
-            = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<com.intellij.openapi.editor.Document, Long> lastEditTimeMap = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final Logger LOG = Logger.getInstance(DocumentChangeListener.class);
 
     @Override
     public void documentChanged(@NotNull DocumentEvent event) {
+        LOG.info("SIA document event received.");
+
         Editor[] editors = EditorFactory.getInstance().getEditors(event.getDocument());
-        if (editors.length == 0) return;
+
+        if (editors.length == 0) {
+            LOG.info("SIA document event skipped: no editors found.");
+            return;
+        }
 
         Project project = editors[0].getProject();
-        if (project == null || project.isDisposed()) return;
+        if (project == null || project.isDisposed()) {
+            LOG.info("SIA document event skipped: project is null or disposed.");
+            return;
+        }
 
-        if (!TelemetrySessionState.getInstance(project).isCollectionActive()) return;
+        if (!TelemetrySessionState.getInstance(project).isCollectionActive()) {
+            LOG.info("SIA document event skipped: collection inactive.");
+            return;
+        }
+
+        LOG.info("SIA document event accepted: collection active.");
 
         TelemetryCollectorService collector = TelemetryCollectorService.getInstance(project);
 
@@ -51,6 +67,7 @@ public class DocumentChangeListener implements DocumentListener {
         int addedNewlines   = countNewlines(newText);
         int deletedNewlines = countNewlines(oldText);
 
+        LOG.info("SIA document metrics event: " + "addedChars=" + newText.length() + ", deletedChars=" + oldText.length() + ", addedNewlines=" + addedNewlines + ", deletedNewlines=" + deletedNewlines);
         // ── Line additions ────────────────────────────────────────────────
         if (addedNewlines > 0) {
             // Newlines added — proper line addition

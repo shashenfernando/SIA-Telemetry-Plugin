@@ -302,6 +302,7 @@ public final class BackendHttpService {
 
                         LOG.info("Developer registration and authentication completed successfully.");
 
+                        flushQueue(project, settings);
                         registrationFailureCount.set(0);
                         nextRegistrationAttemptAt.set(0L);
 
@@ -501,11 +502,8 @@ public final class BackendHttpService {
                         if (outcome == AckOutcome.MALFORMED) break;
                     } else if (response.statusCode() == 401 || response.statusCode() == 403) {
                         LOG.warn("Telemetry authentication rejected (HTTP " + response.statusCode() + "); queued data retained. Re-authentication required.");
-                        if (response.statusCode() == 401) {
-                            settings.setJwtToken(null);
-                            ensureRegistered(project);
-                        }
-
+                        settings.setJwtToken(null);
+                        ensureRegistered(project);
                         break;
                     } else if (response.statusCode() == 400 || response.statusCode() == 422) {
                         // Validation failure specific to THIS snapshot only.
